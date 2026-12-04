@@ -2,6 +2,8 @@
 
 ### Unreleased
 
+- **Fix: a CTB written back keeps its text and its bytes** - a table read from a file now saves the way it was read: every line (including the ones the model does not name) and the entry order are kept, only edited values are replaced, and an unedited table returns the original bytes. An edited one is recompressed at level 9 with a header computed from the new stream, and a header announcing more than 4 MiB of text is refused. This was in the fork once and got left behind when main was rebuilt on upstream. (libviprs/libviprs#1634)
+
 - **Fix: the GEOMAPIMAGE class is declared the way a real drawing declares it** - the class table now says `AcDbGeoMap` / `AcGeolocationObj`, proxy flags 1, entity, instead of `AcDbGeomapImage` / `ObjectDBX Classes` with no flags. The crate still models the record as a class object, so a DWG written with such an object in it declares the class as an object, otherwise it would not read back. The map picture entity itself is still not read. (#79)
 
 - **Fix: the OLE compound file readers are bounded by the blob length** - a crafted blob (a DIFAT sector pointing at itself, a looping FAT or mini-FAT chain, header counts or a stream size past the blob, thousands of entries sharing one chain, tens of thousands of chained directory entries) could allocate gigabytes or overflow the stack. Header counts past the blob, looping chains and a FAT sector listed twice are now refused, a stream never reserves more than the blob holds, the total stream data handed out is capped at the blob length, and the directory tree is walked without recursion (nested storages stop at 64 levels). `entities::try_extract_presentation` returns the typed `OleError`; `extract_presentation` and `ole_user_type` keep their signatures. (#75)

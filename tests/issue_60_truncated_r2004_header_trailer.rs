@@ -27,5 +27,10 @@ fn the_header_before_the_trailer_is_kept() {
 #[test]
 fn the_entities_after_the_header_are_read() {
     let doc = read().expect("the file reads");
-    assert_eq!(doc.entities().filter(|e| matches!(e, EntityType::Insert(_))).count(), 1);
+    assert_eq!(
+        doc.entities()
+            .filter(|e| matches!(e, EntityType::Insert(_)))
+            .count(),
+        1
+    );
 }

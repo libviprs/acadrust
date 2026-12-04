@@ -118,6 +118,8 @@ fn ctb_announced_length_over_cap_is_refused_before_inflating() {
     file[52..56].copy_from_slice(&(5u32 * 1024 * 1024).to_le_bytes());
     // the stream is damaged too: the refusal has to come from the header
     file.truncate(70);
-    let error = PlotStyleTable::from_bytes(NAME, &file).unwrap_err().to_string();
+    let error = PlotStyleTable::from_bytes(NAME, &file)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("announces"), "{error}");
 }

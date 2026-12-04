@@ -8,12 +8,20 @@ use acadrust::{CadDocument, DwgReader};
 use std::io::Cursor;
 
 fn read(bytes: &[u8]) -> CadDocument {
-    DwgReader::from_stream(Cursor::new(bytes.to_vec())).read().unwrap()
+    DwgReader::from_stream(Cursor::new(bytes.to_vec()))
+        .read()
+        .unwrap()
 }
 
 fn inserts(doc: &CadDocument) -> Vec<&acadrust::entities::Insert> {
     doc.entities()
-        .filter_map(|e| if let EntityType::Insert(i) = e { Some(i) } else { None })
+        .filter_map(|e| {
+            if let EntityType::Insert(i) = e {
+                Some(i)
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
@@ -23,7 +31,12 @@ fn a_stored_zero_scale_reads_back_as_zero() {
     let ins = inserts(&doc);
     assert_eq!(ins.len(), 1);
     assert_eq!(ins[0].x_scale().to_bits(), 1.0f64.to_bits());
-    assert_eq!(ins[0].y_scale().to_bits(), 0.0f64.to_bits(), "the file stores 0.0, the reader returned {:e}", ins[0].y_scale());
+    assert_eq!(
+        ins[0].y_scale().to_bits(),
+        0.0f64.to_bits(),
+        "the file stores 0.0, the reader returned {:e}",
+        ins[0].y_scale()
+    );
     assert_eq!(ins[0].z_scale().to_bits(), 1.0f64.to_bits());
 }
 #[test]

@@ -25,7 +25,10 @@ fn round_trip(pl: Polyline2D, version: DxfVersion) -> (String, Vec<Vector3>) {
     doc.add_entity(EntityType::Polyline2D(pl)).unwrap();
     let bytes = DxfWriter::new(&doc).write_to_vec().unwrap();
     let text = String::from_utf8_lossy(&bytes).replace('\r', "");
-    let back = DxfReader::from_reader(Cursor::new(bytes)).unwrap().read().unwrap();
+    let back = DxfReader::from_reader(Cursor::new(bytes))
+        .unwrap()
+        .read()
+        .unwrap();
     let normals = back
         .entities()
         .filter_map(|e| match e {
@@ -49,7 +52,10 @@ fn issue_160_a_heavy_polyline_below_r2000_keeps_its_normal() {
         let (text, normals) = round_trip(flipped(), version);
         let record = polyline_record(&text);
         let count = record.matches("\n230\n-1.0\n").count() + record.matches("\n230\n-1\n").count();
-        assert_eq!(count, 1, "{version:?}: the POLYLINE record has {count} 230 -1 groups, not one");
+        assert_eq!(
+            count, 1,
+            "{version:?}: the POLYLINE record has {count} 230 -1 groups, not one"
+        );
         assert_eq!(normals, vec![Vector3::new(0.0, 0.0, -1.0)], "{version:?}");
     }
 }
@@ -58,9 +64,12 @@ fn issue_160_a_heavy_polyline_below_r2000_keeps_its_normal() {
 fn issue_160_a_spline_fit_polyline_keeps_its_normal_at_every_version() {
     for version in [DxfVersion::AC1014, DxfVersion::AC1015, DxfVersion::AC1032] {
         let mut pl = flipped();
-        pl.flags = pl.flags | PolylineFlags::SPLINE_FIT;
+        pl.flags |= PolylineFlags::SPLINE_FIT;
         let (text, normals) = round_trip(pl, version);
-        assert!(text.contains("\nPOLYLINE\n"), "{version:?}: kept in its heavy form");
+        assert!(
+            text.contains("\nPOLYLINE\n"),
+            "{version:?}: kept in its heavy form"
+        );
         assert_eq!(normals, vec![Vector3::new(0.0, 0.0, -1.0)], "{version:?}");
     }
 }
@@ -70,7 +79,10 @@ fn issue_160_the_default_normal_is_still_not_written() {
     let mut pl = flipped();
     pl.normal = Vector3::UNIT_Z;
     let (text, normals) = round_trip(pl, DxfVersion::AC1014);
-    assert!(!polyline_record(&text).contains("\n230\n"), "a world normal is the default");
+    assert!(
+        !polyline_record(&text).contains("\n230\n"),
+        "a world normal is the default"
+    );
     assert_eq!(normals, vec![Vector3::UNIT_Z]);
 }
 
