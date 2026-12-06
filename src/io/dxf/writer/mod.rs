@@ -94,7 +94,7 @@ impl DxfStreamWriter for ClassCountWriter {
     }
 }
 
-/// One Arch record a non-R12 DXF save does not write.
+/// One record a DXF save does not write, or writes in another form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DxfOmission {
     /// Handle of the skipped record.
@@ -222,6 +222,39 @@ impl<'a> DxfWriter<'a> {
         architecture_omissions(self.document)
     }
 
+    /// Proxy objects read from DXF whose stored data cannot be decoded back
+    /// into DXF groups. The save writes each as binary data (`70 0`) instead
+    /// of the DXF-format data (`70 1`) it was read as.
+    pub fn proxy_format_substitutions(&self) -> Vec<DxfOmission> {
+        if self.version == Some(crate::types::DxfVersion::AC1009) {
+            return Vec::new();
+        }
+        self.document
+            .objects
+            .iter()
+            .filter_map(|(handle, object)| match object {
+                crate::objects::ObjectType::ProxyObject(proxy)
+                    if proxy.from_dxf
+                        && proxy.dxf_data.is_empty()
+                        && super::proxy_dxf_filer::decode_proxy_dxf_data(
+                            &proxy.payload,
+                            &proxy.text_payload,
+                            &proxy.object_ids,
+                        )
+                        .is_err() =>
+                {
+                    Some(DxfOmission {
+                        handle: *handle,
+                        name: "ACAD_PROXY_OBJECT".to_string(),
+                        reason: "its DXF-format data does not decode; written as binary data (70 0)"
+                            .to_string(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Write to a file
     pub fn write_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
         self.validate_architecture_records()?;
@@ -273,6 +306,8 @@ impl<'a> DxfWriter<'a> {
             let mut stream_writer = DxfTextWriter::new(writer);
             if let Some(encoding) = encoding {
                 stream_writer.set_encoding(encoding);
+            } else if output_version < crate::types::DxfVersion::AC1021 {
+                stream_writer.set_legacy_utf8();
             }
             self.write_dxf(&mut stream_writer, output_version)?;
             stream_writer.flush()?;
@@ -346,6 +381,7 @@ impl<'a> DxfWriter<'a> {
         if output_version >= crate::types::DxfVersion::AC1021 {
             crate::objects::prepare_table_entity_roundtrip(&mut prepared);
         }
+        crate::objects::prepare_table_recompose_data(&mut prepared);
         // Before R2018 a multiline attribute is written the way AutoCAD
         // down-saves it: one line per attribute plus an ACAD_MLATT record.
         if (crate::types::DxfVersion::AC1015..crate::types::DxfVersion::AC1032)
@@ -394,6 +430,7 @@ impl<'a> DxfWriter<'a> {
         let mut section_writer = SectionWriter::new(writer, handle_start, handle_seed);
         section_writer.set_version(output_version);
         section_writer.build_valid_handles(document);
+        section_writer.gather_owned_dictionaries(document);
         if let Some(counts) = class_counts {
             section_writer.set_class_instance_counts(counts);
         }
@@ -406,6 +443,7 @@ impl<'a> DxfWriter<'a> {
         section_writer.write_entities(document)?;
         section_writer.write_objects(document)?;
         section_writer.write_acdsdata()?;
+        section_writer.write_thumbnail(document)?;
 
         // Write EOF
         writer.write_string(0, "EOF")?;
@@ -435,6 +473,8 @@ impl<'a> DxfWriter<'a> {
             crate::io::dxf::code_page::encoding_from_code_page(&self.document.header.code_page)
         {
             stream_writer.set_encoding(encoding);
+        } else {
+            stream_writer.set_legacy_utf8();
         }
         r12::write_r12(&mut stream_writer, self.document)?;
         stream_writer.flush()?;
@@ -466,8 +506,11 @@ fn count_extra_handles(document: &CadDocument, version: crate::types::DxfVersion
                 {
                     continue;
                 }
-                // Vertices + SEQEND all use allocate_handle()
-                count += polyline.vertices.len() as u64 + 1;
+                // Kept VERTEX/SEQEND handles are reused; only missing ones are allocated
+                count += polyline.vertices.iter().filter(|v| v.handle.is_null()).count() as u64;
+                if polyline.seqend_handle.is_none_or(|h| h.is_null()) {
+                    count += 1;
+                }
             }
             EntityType::Polyline3D(polyline) => {
                 for vertex in &polyline.vertices {

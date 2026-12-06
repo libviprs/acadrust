@@ -824,13 +824,39 @@ pub fn read_layout_print_config(reader: &mut DwgMergedReader) -> ExtendedEntityD
     })
 }
 
-pub fn read_proxy_entity(
+/// Fields of a proxy entity or object (ACAD_PROXY_ENTITY, ACAD_PROXY_OBJECT)
+/// that come before its data.
+pub(crate) struct ProxyFields {
+    pub class_id: i32,
+    pub dxf_subclass: String,
+    pub version: i32,
+    pub dwg_version: i32,
+    pub maintenance_version: i32,
+    pub from_dxf: bool,
+}
+
+/// Reads the fields of a proxy record before its data (ODA specification
+/// 20.4.90). From R2000 they are the class number (DXF 91), the R2004+ class
+/// name, the data format (DXF 95; version and maintenance version apart from
+/// R2018) and the origin bit (DXF 70). R13 and R14 store the record type
+/// (DXF 90, 498 or 499) and the class number: their data has no format of its
+/// own and no origin bit, so these are left 0 and `false`.
+pub(crate) fn read_proxy_fields(
     reader: &mut DwgMergedReader,
     version: DwgVersion,
     dxf_version: DxfVersion,
-    proxy_data: Vec<u8>,
-    current_handle: u64,
-) -> ExtendedEntityData {
+) -> ProxyFields {
+    if !version.r2000_plus() {
+        let _record_type = reader.read_bit_long();
+        return ProxyFields {
+            class_id: reader.read_bit_long(),
+            dxf_subclass: String::new(),
+            version: 0,
+            dwg_version: 0,
+            maintenance_version: 0,
+            from_dxf: false,
+        };
+    }
     let class_id = reader.read_bit_long();
     let dxf_subclass = if dxf_version > DxfVersion::AC1015 {
         reader.read_variable_text()
@@ -845,11 +871,31 @@ pub fn read_proxy_entity(
         let combined = reader.read_bit_long();
         (combined, combined & 0xffff, combined >> 16)
     };
-    let from_dxf = if version.r2000_plus() {
-        reader.read_bit()
-    } else {
-        false
-    };
+    ProxyFields {
+        class_id,
+        dxf_subclass,
+        version: version_value,
+        dwg_version,
+        maintenance_version,
+        from_dxf: reader.read_bit(),
+    }
+}
+
+pub fn read_proxy_entity(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+    dxf_version: DxfVersion,
+    proxy_data: Vec<u8>,
+    current_handle: u64,
+) -> ExtendedEntityData {
+    let ProxyFields {
+        class_id,
+        dxf_subclass,
+        version: version_value,
+        dwg_version,
+        maintenance_version,
+        from_dxf,
+    } = read_proxy_fields(reader, version, dxf_version);
     let (payload, text_payload, object_ids) = read_proxy_payload(reader, current_handle);
     if let Some(envelope) =
         crate::objects::semantic_property::decode_registered_class_envelope(&payload)
@@ -874,6 +920,7 @@ pub fn read_proxy_entity(
         payload,
         text_payload,
         object_ids,
+        dxf_data: Vec::new(),
     })
 }
 
@@ -2302,6 +2349,8 @@ pub struct Ole2FrameData {
     /// Frame corners decoded from the OLE data blob (see `ole2frame_corners`).
     pub upper_left: Vector3,
     pub lower_right: Vector3,
+    /// The OLE data exactly as stored (see `Ole2Frame::set_payload`).
+    pub data: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -2311,6 +2360,8 @@ pub struct AttributeCommonData {
     pub att_version: u8,
     pub att_type: u8,
     pub embedded_mtext: Option<MTextData>,
+    /// The single-line value as stored, before a multiline attribute's MTEXT replaces it.
+    pub single_line_value: Option<String>,
     pub tag: String,
     /// ATTDEF prompt string. Empty for ATTRIB entities (the stream carries no
     /// prompt for an attribute instance — it lives on the definition).
@@ -2945,8 +2996,9 @@ pub fn read_viewport(
         0
     };
 
-    // Status/UCS data (read for all versions)
-    let frozen_layer_count = reader.read_bit_long();
+    // Status/UCS data (read for all versions). The frozen layer handles
+    // follow in the handle stream, so the count is checked like any other.
+    let frozen_layer_count = reader.read_count();
     let status_flags = reader.read_bit_long();
     let style_sheet = reader.read_variable_text();
     let render_mode = reader.read_byte();
@@ -3641,11 +3693,11 @@ fn read_cell_style(reader: &mut DwgMergedReader) -> Option<CellStyle> {
     for _ in 0..nborders {
         let edge = reader.read_bit_long() as u32;
         if matches!(edge, 1 | 2 | 4 | 8 | 0x10 | 0x20) {
-            style.applied_border_edges |= CellEdgeFlags::from_bits_retain(edge);
+            style.applied_border_edges |= CellEdgeFlags::from_grid_line_type(edge);
             let border = read_border(reader);
             match edge {
                 1 => style.top_border = border,
-                2 => style.right_border = border,
+                0x20 => style.right_border = border,
                 4 => style.bottom_border = border,
                 8 => style.left_border = border,
                 _ => style.additional_borders.push((edge, border)),
@@ -3918,9 +3970,8 @@ fn read_table_cell_data(
         _ => {}
     }
 
-    // Per-cell style override block (each conditional gated on the override
-    // flags; the grid line-weight bit gates both the weight and the visibility
-    // read, mirroring the source exactly to stay byte-aligned).
+    // Per-cell style override block: each field is present only when its bit
+    // is set in the override flags.
     if reader.read_bit() {
         let flags = reader.read_bit_long();
         let mut style = CellStyle::new();
@@ -3948,21 +3999,29 @@ fn read_table_cell_data(
         if flags & 0x20 != 0 {
             style.text_height = reader.read_bit_double();
         }
-        // Per edge: colour, line weight, visibility.
-        for (color_bit, lw_bit, border) in [
-            (0x40, 0x400, &mut style.top_border),
-            (0x80, 0x800, &mut style.right_border),
-            (0x100, 0x1000, &mut style.bottom_border),
-            (0x200, 0x2000, &mut style.left_border),
-        ] {
-            if flags & color_bit != 0 {
+        // Per edge (top, right, bottom, left): colour, line weight and
+        // visibility, each under its own bit. A virtual edge (the adjacent
+        // cell holds the shared edge) has no data, whatever its bits say.
+        for (edge, border) in [
+            &mut style.top_border,
+            &mut style.right_border,
+            &mut style.bottom_border,
+            &mut style.left_border,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if cell.virtual_edge & (1 << edge) != 0 {
+                continue;
+            }
+            if flags & (0x40 << edge) != 0 {
                 border.color = reader.read_cm_true_color();
             }
-            if flags & lw_bit != 0 {
+            if flags & (0x400 << edge) != 0 {
                 border.line_weight = crate::types::LineWeight::from_value(reader.read_bit_short());
             }
-            if flags & lw_bit != 0 {
-                border.invisible = reader.read_bit_short() == 0;
+            if flags & (0x4000 << edge) != 0 {
+                border.invisible = reader.read_bit_short() != 0;
             }
         }
         cell.style = Some(style);
@@ -3990,7 +4049,8 @@ fn read_legacy_table_style_override(reader: &mut DwgMergedReader) -> LegacyTable
         value.title_suppressed = Some(reader.read_bit());
     }
     if flags & 0x0002 != 0 {
-        value.header_suppressed = Some(reader.read_bit());
+        // Header suppressed: "always true", no data in DWG.
+        value.header_suppressed = Some(true);
     }
     if flags & 0x0004 != 0 {
         value.flow_direction = Some(reader.read_bit_short());
@@ -4129,7 +4189,7 @@ pub fn read_table(
         unknown_short = reader.read_bit_short();
         horizontal_direction = reader.read_3bit_double();
 
-        if reader.read_bit_long() == 1 {
+        if reader.read_bit_long() != 0 {
             break_options = reader.read_bit_long();
             break_flow_direction = reader.read_bit_long();
             break_spacing = reader.read_bit_double();
@@ -4298,6 +4358,7 @@ pub fn read_wipeout(reader: &mut DwgMergedReader, version: DwgVersion) -> Raster
 }
 
 pub fn read_ole2frame(reader: &mut DwgMergedReader, version: DwgVersion) -> Ole2FrameData {
+    // The OLE version (DXF 70), 2 in every saved frame.
     let object_type = reader.read_bit_short();
     let mode = if version.r2000_plus() {
         reader.read_bit_short()
@@ -4311,6 +4372,7 @@ pub fn read_ole2frame(reader: &mut DwgMergedReader, version: DwgVersion) -> Ole2
     let declared = reader.read_bit_long();
     let data_len = reader.checked_main_count(i64::from(declared), 8) as usize;
     let data = reader.read_bytes(data_len);
+    // The plot quality (DXF 73), kept in `lock_aspect`.
     let lock_aspect = if version.r2000_plus() {
         reader.read_byte()
     } else {
@@ -4326,6 +4388,7 @@ pub fn read_ole2frame(reader: &mut DwgMergedReader, version: DwgVersion) -> Ole2
         lock_aspect,
         upper_left,
         lower_right,
+        data,
     }
 }
 
@@ -4496,6 +4559,7 @@ pub fn read_attribute_definition(
     // A multiline attribute (mtext_type > 1) embeds a full MTEXT here; its text
     // is the real multiline default value, which the single-line field above
     // truncates to the first line.
+    let mut single_line_value = None;
     let embedded_mtext = if att_type > 1 {
         let mtext = read_embedded_mtext(reader, version, dxf_version);
         let annotative_data_size = reader.read_bit_short();
@@ -4504,7 +4568,7 @@ pub fn read_attribute_definition(
             let _application = reader.read_handle();
             let _unknown = reader.read_bit_short();
         }
-        text_data.value = mtext.value.clone();
+        single_line_value = Some(std::mem::replace(&mut text_data.value, mtext.value.clone()));
         Some(mtext)
     } else {
         None
@@ -4530,6 +4594,7 @@ pub fn read_attribute_definition(
         att_version,
         att_type,
         embedded_mtext,
+        single_line_value,
         tag,
         prompt,
         field_length,
@@ -4561,6 +4626,7 @@ pub fn read_attribute_entity(
     // A multiline attribute (mtext_type > 1) embeds a full MTEXT here; its text
     // is the real multiline value, which the single-line field above truncates
     // to the first line ("A" instead of "A\PB").
+    let mut single_line_value = None;
     let embedded_mtext = if att_type > 1 {
         let mtext = read_embedded_mtext(reader, version, dxf_version);
         let annotative_data_size = reader.read_bit_short();
@@ -4569,7 +4635,7 @@ pub fn read_attribute_entity(
             let _application = reader.read_handle();
             let _unknown = reader.read_bit_short();
         }
-        text_data.value = mtext.value.clone();
+        single_line_value = Some(std::mem::replace(&mut text_data.value, mtext.value.clone()));
         Some(mtext)
     } else {
         None
@@ -4591,6 +4657,7 @@ pub fn read_attribute_entity(
         att_version,
         att_type,
         embedded_mtext,
+        single_line_value,
         tag,
         prompt: String::new(),
         field_length,
@@ -4790,7 +4857,7 @@ pub fn read_multileader(
     crate::io::leader_codes::dwg(
         reader,
         text_attachment_point,
-        &[1, 2, 3],
+        &[1, 2, 3, 4, 5, 6, 7, 8, 9],
         "read_multileader.text_attachment_point",
     );
     let scale_factor = reader.read_bit_double();
@@ -4876,10 +4943,67 @@ pub(crate) fn read_multileader_annotation_context(
     standalone: bool,
 ) -> MultiLeaderAnnotContext {
     // Leader root count
-    let mut leader_root_count = safe_count(reader.read_bit_long(), reader);
-    let standalone_uses_root_flags = standalone && leader_root_count == 0;
-    let mut standalone_flags = 0u8;
+    let leader_root_count = safe_count(reader.read_bit_long(), reader);
     if standalone && leader_root_count == 0 {
+        // Standalone object-context records with a leading BL(0) appear in two
+        // layouts in the wild:
+        //   1. Compatibility 7-bit root-flags header (5 flags + 2 root-count bits),
+        //   2. Standard direct BL(0) count (0 leader roots, e.g. text-only MLeader),
+        //      followed immediately by `scale_factor`.
+        // Probe the 7-bit header first and fall back to the direct BL(0) form
+        // when it fits the record cleanly.
+        let mut with_root_flags = reader.clone();
+        let flagged = read_multileader_annotation_context_body(
+            &mut with_root_flags,
+            version,
+            dxf_version,
+            0,
+            true,
+        );
+        let flagged_ok = with_root_flags.check_error().is_ok();
+        let flagged_fits = flagged_ok && with_root_flags.main_remaining_bits() == 0;
+        if flagged_fits {
+            *reader = with_root_flags;
+            return flagged;
+        }
+
+        let mut direct = reader.clone();
+        let direct_ctx = read_multileader_annotation_context_body(
+            &mut direct,
+            version,
+            dxf_version,
+            0,
+            false,
+        );
+        let direct_ok = direct.check_error().is_ok();
+        let direct_fits = direct_ok && direct.main_remaining_bits() == 0;
+        if direct_fits || (!flagged_ok && direct_ok) {
+            *reader = direct;
+            return direct_ctx;
+        }
+
+        *reader = with_root_flags;
+        return flagged;
+    }
+
+    read_multileader_annotation_context_body(
+        reader,
+        version,
+        dxf_version,
+        leader_root_count,
+        false,
+    )
+}
+
+fn read_multileader_annotation_context_body(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+    dxf_version: DxfVersion,
+    mut leader_root_count: i32,
+    standalone_uses_root_flags: bool,
+) -> MultiLeaderAnnotContext {
+    let mut standalone_flags = 0u8;
+    if standalone_uses_root_flags {
         for bit in 0..5 {
             if reader.read_bit() {
                 standalone_flags |= 1 << bit;
@@ -5004,7 +5128,7 @@ pub(crate) fn read_multileader_annotation_context(
             crate::io::leader_codes::dwg(
                 reader,
                 code,
-                &[1, 2, 3],
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9],
                 "read_multileader_annotation_context.TextAttachmentPointType",
             )
         });
@@ -5880,6 +6004,134 @@ fn read_surface_embedded_entity(
     )
 }
 
+/// The class data of a lofted surface after its isoline counts: the loft
+/// transform, the cross-section, guide and path counts, the loft options and
+/// the embedded entities.
+fn read_lofted_surface_data(
+    reader: &mut DwgMergedReader,
+    version: DwgVersion,
+    dxf_version: DxfVersion,
+) -> SurfaceData {
+    let loft_transform = read_surface_matrix(reader);
+    let mut cross_section_entities = Vec::new();
+    let mut guide_entities = Vec::new();
+    let mut path_entity = None;
+    let (
+        plane_normal_lofting_type,
+        start_draft_angle,
+        end_draft_angle,
+        start_draft_magnitude,
+        end_draft_magnitude,
+        arc_length_parameterization,
+        no_twist,
+        align_direction,
+        simple_surfaces,
+        closed_surfaces,
+        solid,
+        ruled_surface,
+        virtual_guide,
+    ) = {
+        let cross_count = safe_count(reader.read_bit_short() as i32, reader);
+        let guide_count = safe_count(reader.read_bit_short() as i32, reader);
+        let has_path = reader.read_bit();
+        let values = (
+            reader.read_bit_double(),
+            reader.read_bit_double(),
+            reader.read_bit_double(),
+            reader.read_bit_double(),
+            reader.read_bit(),
+            reader.read_bit(),
+            reader.read_bit(),
+            reader.read_bit(),
+            reader.read_bit(),
+            reader.read_bit(),
+            reader.read_bit(),
+            reader.read_bit(),
+            reader.read_bit_long(),
+        );
+        cross_section_entities.reserve(cross_count as usize);
+        guide_entities.reserve(guide_count as usize);
+        for _ in 0..cross_count {
+            if let Some(entity) = read_surface_embedded_entity(reader, version, dxf_version)
+            {
+                cross_section_entities.push(entity);
+            }
+        }
+        for _ in 0..guide_count {
+            if let Some(entity) = read_surface_embedded_entity(reader, version, dxf_version)
+            {
+                guide_entities.push(entity);
+            }
+        }
+        if has_path {
+            path_entity = read_surface_embedded_entity(reader, version, dxf_version);
+        }
+        (
+            values.12, values.0, values.1, values.2, values.3, values.4, values.5,
+            values.6, values.7, values.8, values.9, values.10, values.11,
+        )
+    };
+    SurfaceData::Lofted {
+        loft_transform,
+        cross_section_entities,
+        guide_entities,
+        path_entity,
+        plane_normal_lofting_type,
+        start_draft_angle,
+        end_draft_angle,
+        start_draft_magnitude,
+        end_draft_magnitude,
+        arc_length_parameterization,
+        no_twist,
+        align_direction,
+        simple_surfaces,
+        closed_surfaces,
+        solid,
+        ruled_surface,
+        virtual_guide,
+        cross_sections: Vec::new(),
+        guide_curves: Vec::new(),
+        path_curve: None,
+    }
+}
+
+/// The class data of an AC1027 NURBS surface after its isoline counts.
+fn read_nurb_surface_data(reader: &mut DwgMergedReader) -> SurfaceData {
+    SurfaceData::Nurb {
+        short_170: reader.read_bit_short(),
+        cv_hull_display: reader.read_bit(),
+        u_vector1: reader.read_3bit_double(),
+        v_vector1: reader.read_3bit_double(),
+        u_vector2: reader.read_3bit_double(),
+        v_vector2: reader.read_3bit_double(),
+    }
+}
+
+/// The round-trip data a drawing saved in a format before AC1027 keeps for a
+/// lofted (or network) or NURBS surface it writes as a plain surface: BS u
+/// and BS v isoline counts, one RC (0 in every saved record), then the class
+/// data of `kind` in its AC1027 form. `None` for another kind, or unless the
+/// data reads to its end (only byte padding left).
+pub(crate) fn read_surface_round_trip(
+    bytes: &[u8],
+    kind: SurfaceKind,
+) -> Option<(i16, i16, SurfaceData)> {
+    let dxf_version = DxfVersion::AC1032;
+    let version = DwgVersion::from_dxf_version(dxf_version).ok()?;
+    let mut reader = DwgMergedReader::new(bytes.to_vec(), dxf_version, bytes.len() as i64 * 8);
+    let u_isolines = reader.read_bit_short();
+    let v_isolines = reader.read_bit_short();
+    let _reserved = reader.read_byte();
+    let data = match kind {
+        SurfaceKind::Lofted => read_lofted_surface_data(&mut reader, version, dxf_version),
+        SurfaceKind::Nurb => read_nurb_surface_data(&mut reader),
+        _ => return None,
+    };
+    let remaining = bytes.len() as i64 * 8 - reader.position_in_bits();
+    (reader.check_error().is_ok() && (0..8).contains(&remaining))
+        .then_some((u_isolines, v_isolines, data))
+}
+
 pub fn read_surface(
     reader: &mut DwgMergedReader,
     version: DwgVersion,
@@ -5887,16 +6139,15 @@ pub fn read_surface(
     has_ds_data: bool,
     kind: SurfaceKind,
 ) -> SurfaceEntityData {
-    // The optional extra modeler block belongs to AcDs-backed (R2013+) surfaces.
-    // On inline pre-R2013 ACIS surfaces, the next fields are the surface isoline counts;
-    // probing them inside read_acis_entity_impl shifts the record by one bit.
-    let allow_extra = has_ds_data || version.r2013_plus(dxf_version);
-    let Some(mut acis) = read_acis_entity_impl(
+    // A clear extra-body flag (the bit after the wireframe) means a second
+    // modeler body follows it, in every version: the surface isoline counts
+    // come after that body, or right after the flag when it is set.
+    let Some(acis) = read_acis_entity_impl(
         reader,
         version,
         dxf_version,
         has_ds_data,
-        allow_extra,
+        true,
         false,
         None,
     ) else {
@@ -5912,27 +6163,8 @@ pub fn read_surface(
     };
     // Surface records do not have the 3DSOLID history-id handle slot.
     let history_handle = 0;
-    // The modeler version is already part of the ACIS header. Native
-    // surfaces begin with the two isoline counts immediately after it,
-    // except when an R2004 surface keeps a second modeler body there.
-    // That body uses the extra-modeler framing (unknown bit, version,
-    // SAB/SAT) while the COMMON_3DSOLID gate stays set, so the shared
-    // solid reader leaves it in the stream. Accept it only when the
-    // following isoline counts are plausible; otherwise rewind.
+    // The modeler version is already part of the ACIS header.
     let modeler_format_version = 1;
-    if acis.extra_acis_data.is_none() && !reader.has_error() {
-        let body_start = reader.position_in_bits();
-        if let Some(body) = read_extra_acis_data(reader, None) {
-            let mut peek = reader.clone();
-            let u = peek.read_bit_short();
-            let v = peek.read_bit_short();
-            if (0..=512).contains(&u) && (0..=512).contains(&v) && !peek.has_error() {
-                acis.extra_acis_data = Some(body);
-            } else {
-                reader.set_position_in_bits(body_start);
-            }
-        }
-    }
     let u_isolines = reader.read_bit_short();
     let v_isolines = reader.read_bit_short();
     let surface_data = match kind {
@@ -5950,89 +6182,7 @@ pub fn read_surface(
                 sweep_transform,
             }
         }
-        SurfaceKind::Lofted => {
-            let loft_transform = read_surface_matrix(reader);
-            let mut cross_section_entities = Vec::new();
-            let mut guide_entities = Vec::new();
-            let mut path_entity = None;
-            let (
-                plane_normal_lofting_type,
-                start_draft_angle,
-                end_draft_angle,
-                start_draft_magnitude,
-                end_draft_magnitude,
-                arc_length_parameterization,
-                no_twist,
-                align_direction,
-                simple_surfaces,
-                closed_surfaces,
-                solid,
-                ruled_surface,
-                virtual_guide,
-            ) = {
-                let cross_count = safe_count(reader.read_bit_short() as i32, reader);
-                let guide_count = safe_count(reader.read_bit_short() as i32, reader);
-                let has_path = reader.read_bit();
-                let values = (
-                    reader.read_bit_double(),
-                    reader.read_bit_double(),
-                    reader.read_bit_double(),
-                    reader.read_bit_double(),
-                    reader.read_bit(),
-                    reader.read_bit(),
-                    reader.read_bit(),
-                    reader.read_bit(),
-                    reader.read_bit(),
-                    reader.read_bit(),
-                    reader.read_bit(),
-                    reader.read_bit(),
-                    reader.read_bit_long(),
-                );
-                cross_section_entities.reserve(cross_count as usize);
-                guide_entities.reserve(guide_count as usize);
-                for _ in 0..cross_count {
-                    if let Some(entity) = read_surface_embedded_entity(reader, version, dxf_version)
-                    {
-                        cross_section_entities.push(entity);
-                    }
-                }
-                for _ in 0..guide_count {
-                    if let Some(entity) = read_surface_embedded_entity(reader, version, dxf_version)
-                    {
-                        guide_entities.push(entity);
-                    }
-                }
-                if has_path {
-                    path_entity = read_surface_embedded_entity(reader, version, dxf_version);
-                }
-                (
-                    values.12, values.0, values.1, values.2, values.3, values.4, values.5,
-                    values.6, values.7, values.8, values.9, values.10, values.11,
-                )
-            };
-            SurfaceData::Lofted {
-                loft_transform,
-                cross_section_entities,
-                guide_entities,
-                path_entity,
-                plane_normal_lofting_type,
-                start_draft_angle,
-                end_draft_angle,
-                start_draft_magnitude,
-                end_draft_magnitude,
-                arc_length_parameterization,
-                no_twist,
-                align_direction,
-                simple_surfaces,
-                closed_surfaces,
-                solid,
-                ruled_surface,
-                virtual_guide,
-                cross_sections: Vec::new(),
-                guide_curves: Vec::new(),
-                path_curve: None,
-            }
-        }
+        SurfaceKind::Lofted => read_lofted_surface_data(reader, version, dxf_version),
         SurfaceKind::Revolved => {
             let (
                 draft_angle,
@@ -6089,14 +6239,7 @@ pub fn read_surface(
         }
         SurfaceKind::Nurb => {
             if version.r2013_plus(dxf_version) {
-                SurfaceData::Nurb {
-                    short_170: reader.read_bit_short(),
-                    cv_hull_display: reader.read_bit(),
-                    u_vector1: reader.read_3bit_double(),
-                    v_vector1: reader.read_3bit_double(),
-                    u_vector2: reader.read_3bit_double(),
-                    v_vector2: reader.read_3bit_double(),
-                }
+                read_nurb_surface_data(reader)
             } else {
                 SurfaceData::Nurb {
                     short_170: 0,
@@ -6212,7 +6355,9 @@ fn read_wire(reader: &mut DwgMergedReader, wide_color: bool) -> Wire {
         y_axis = reader.read_3bit_double();
         z_axis = reader.read_3bit_double();
         translation = reader.read_3bit_double();
-        scale = reader.read_3bit_double();
+        // The scale is one BD (uniform scale), not a 3BD.
+        let uniform = reader.read_bit_double();
+        scale = Vector3::new(uniform, uniform, uniform);
         has_rotation = reader.read_bit();
         has_reflection = reader.read_bit();
         has_shear = reader.read_bit();
@@ -6253,6 +6398,85 @@ mod tests {
     use crate::io::dwg::dwg_version::DwgVersion;
     use crate::types::DxfVersion;
 
+    /// The round-trip data of a network surface as a drawing saved before
+    /// AC1027 keeps it: BS u, BS v, RC 0, then the lofted class data (here
+    /// with no cross sections, guides or path).
+    #[test]
+    fn lofted_round_trip_reads_its_isolines_and_class_data() {
+        let mut writer = DwgMergedWriter::new(DwgVersion::AC18, DxfVersion::AC1018);
+        writer.write_bit_short(3);
+        writer.write_bit_short(4);
+        writer.write_byte(0);
+        for index in 0..16 {
+            writer.write_bit_double(if index % 5 == 0 { 1.0 } else { 0.0 });
+        }
+        writer.write_bit_short(0); // cross sections
+        writer.write_bit_short(0); // guides
+        writer.write_bit(false); // no path
+        for value in [0.0, 0.0, 0.0, 0.0] {
+            writer.write_bit_double(value); // draft angles and magnitudes
+        }
+        for flag in [false, true, false, true, false, false, false, true] {
+            writer.write_bit(flag);
+        }
+        writer.write_bit_long(5); // plane normal lofting type
+        let bytes = writer.merge();
+        let (u, v, data) =
+            read_surface_round_trip(&bytes, SurfaceKind::Lofted).expect("round-trip data");
+        assert_eq!((u, v), (3, 4));
+        match data {
+            SurfaceData::Lofted {
+                loft_transform,
+                no_twist,
+                virtual_guide,
+                plane_normal_lofting_type,
+                ..
+            } => {
+                assert_eq!(loft_transform[0], 1.0);
+                assert_eq!(loft_transform[5], 1.0);
+                assert!(no_twist);
+                assert!(virtual_guide);
+                assert_eq!(plane_normal_lofting_type, 5);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Data that does not read to its end is not taken.
+        let mut longer = bytes.clone();
+        longer.extend_from_slice(&[0xFF; 4]);
+        assert!(read_surface_round_trip(&longer, SurfaceKind::Lofted).is_none());
+    }
+
+    /// The round-trip data of a NURBS surface: BS u, BS v, RC 0, then the
+    /// AC1027 NURBS class data (BS, B, four 3BD).
+    #[test]
+    fn nurb_round_trip_reads_its_isolines_and_class_data() {
+        let mut writer = DwgMergedWriter::new(DwgVersion::AC18, DxfVersion::AC1018);
+        writer.write_bit_short(7);
+        writer.write_bit_short(2);
+        writer.write_byte(0);
+        writer.write_bit_short(1);
+        writer.write_bit(true);
+        for value in [1.0, 2.0, 3.0, 4.0] {
+            writer.write_3bit_double(Vector3::new(value, 0.0, 0.0));
+        }
+        let bytes = writer.merge();
+        let (u, v, data) =
+            read_surface_round_trip(&bytes, SurfaceKind::Nurb).expect("round-trip data");
+        assert_eq!((u, v), (7, 2));
+        assert_eq!(
+            data,
+            SurfaceData::Nurb {
+                short_170: 1,
+                cv_hull_display: true,
+                u_vector1: Vector3::new(1.0, 0.0, 0.0),
+                v_vector1: Vector3::new(2.0, 0.0, 0.0),
+                u_vector2: Vector3::new(3.0, 0.0, 0.0),
+                v_vector2: Vector3::new(4.0, 0.0, 0.0),
+            }
+        );
+        assert!(read_surface_round_trip(&bytes, SurfaceKind::Plane).is_none());
+    }
+
     fn make_reader(
         dwg: DwgVersion,
         dxf: DxfVersion,
@@ -6263,6 +6487,81 @@ mod tests {
         let data = writer.merge();
         let hsb = writer.handle_start_bits();
         DwgMergedReader::new(data, dxf, hsb)
+    }
+
+    /// Writes one wire the way the DWG format defines it: the transform's
+    /// scale is a single BD (uniform scale), not a 3BD. Built from raw
+    /// primitives so it does not depend on `ObjectWriter`.
+    fn write_spec_wire(
+        w: &mut DwgMergedWriter,
+        acis_index: i32,
+        points: &[Vector3],
+        transform: Option<(Vector3, Vector3, Vector3, Vector3, f64, [bool; 3])>,
+    ) {
+        w.write_byte(1); // wire type
+        w.write_bit_long(-7); // selection marker
+        w.write_bit_short(5); // colour
+        w.write_bit_long(acis_index);
+        w.write_bit_long(points.len() as i32);
+        for p in points {
+            w.write_3bit_double(*p);
+        }
+        match transform {
+            None => w.write_bit(false),
+            Some((x, y, z, t, scale, flags)) => {
+                w.write_bit(true);
+                w.write_3bit_double(x);
+                w.write_3bit_double(y);
+                w.write_3bit_double(z);
+                w.write_3bit_double(t);
+                w.write_bit_double(scale); // one BD, not a 3BD
+                for flag in flags {
+                    w.write_bit(flag);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wire_transform_scale_is_one_bit_double_and_the_next_wire_stays_in_sync() {
+        let dwg = DwgVersion::AC24;
+        let dxf = DxfVersion::AC1032;
+        let (x, y, z) = (
+            Vector3::new(-1.0, 0.0, 0.0),
+            Vector3::new(0.0, -1.0, 0.0),
+            Vector3::UNIT_Z,
+        );
+        let t = Vector3::new(10.5, -20.25, 30.125);
+        let first_points = [Vector3::new(1.0, 2.0, 3.0), Vector3::new(4.0, 5.0, 6.0)];
+        let second_points = [Vector3::new(7.0, 8.0, 9.0)];
+        let mut reader = make_reader(dwg, dxf, |w| {
+            write_spec_wire(
+                w,
+                3,
+                &first_points,
+                Some((x, y, z, t, 2.5, [true, false, true])),
+            );
+            write_spec_wire(w, 4, &second_points, None);
+        });
+
+        let first = read_wire(&mut reader, false);
+        assert_eq!(first.acis_index, 3);
+        assert_eq!(first.selection_marker, -7);
+        assert_eq!(first.points, first_points.to_vec());
+        assert!(first.has_transform);
+        assert_eq!((first.x_axis, first.y_axis, first.z_axis), (x, y, z));
+        assert_eq!(first.translation, t);
+        assert_eq!(first.scale, Vector3::new(2.5, 2.5, 2.5));
+        assert!(first.has_rotation);
+        assert!(!first.has_reflection);
+        assert!(first.has_shear);
+
+        let second = read_wire(&mut reader, false);
+        assert_eq!(second.acis_index, 4);
+        assert_eq!(second.selection_marker, -7);
+        assert_eq!(second.points, second_points.to_vec());
+        assert!(!second.has_transform);
+        reader.check_error().expect("both wires decode cleanly");
     }
 
     #[test]
@@ -6280,29 +6579,54 @@ mod tests {
         assert!(reader.check_error().is_err());
     }
 
-    #[test]
-    fn r2004_surface_keeps_a_second_modeler_body_ahead_of_isolines() {
+    /// An R2004 surface record: the inline body (empty flag, unknown bit,
+    /// BS version 2, SAB), the wireframe flag, then the extra-body flag. A
+    /// clear flag is followed by the second body (unknown bit, BS version 2,
+    /// SAB), and the isoline counts follow that body; a set flag is followed
+    /// by the isoline counts.
+    fn r2004_surface(second_body: Option<&[u8]>) -> (SurfaceEntityData, Vec<u8>) {
         let sab = crate::entities::acis::SabWriter::write(
             &crate::entities::acis::primitives::build_box([0.0, 0.0, 0.0], 1.0, 2.0, 3.0),
         );
         let dwg = DwgVersion::AC18;
         let dxf = DxfVersion::AC1018;
         let mut reader = make_reader(dwg, dxf, |writer| {
-            writer.write_bit(true); // no inline primary body
-            writer.write_bit(false); // no wireframe cache
-            writer.write_bit(true); // COMMON_3DSOLID extra gate stays set
+            writer.write_bit(false); // inline body present
             writer.write_bit(false);
             writer.write_bit_short(2);
             writer.write_bytes(&sab);
+            writer.write_bit(false); // no wireframe cache
+            writer.write_bit(second_body.is_none());
+            if let Some(body) = second_body {
+                writer.write_bit(false);
+                writer.write_bit_short(2);
+                writer.write_bytes(body);
+            }
             writer.write_bit_short(6);
             writer.write_bit_short(4);
         });
         let surface = read_surface(&mut reader, dwg, dxf, false, SurfaceKind::Generic);
         reader.check_error().expect("surface record");
-        assert_eq!(surface.u_isolines, 6);
-        assert_eq!(surface.v_isolines, 4);
-        let extra = surface.acis.extra_acis_data.expect("second modeler body");
-        assert_eq!(extra.sab_data, sab);
+        (surface, sab)
+    }
+
+    #[test]
+    fn r2004_surface_reads_the_second_body_its_flag_announces() {
+        let second = crate::entities::acis::SabWriter::write(
+            &crate::entities::acis::primitives::build_box([5.0, 0.0, 0.0], 1.0, 1.0, 1.0),
+        );
+        let (surface, sab) = r2004_surface(Some(&second));
+        assert_eq!(surface.acis.sab_data, sab);
+        assert_eq!(surface.acis.extra_acis_data.expect("second body").sab_data, second);
+        assert_eq!((surface.u_isolines, surface.v_isolines), (6, 4));
+    }
+
+    #[test]
+    fn r2004_surface_without_the_flag_reads_the_isolines_next() {
+        let (surface, sab) = r2004_surface(None);
+        assert_eq!(surface.acis.sab_data, sab);
+        assert!(surface.acis.extra_acis_data.is_none());
+        assert_eq!((surface.u_isolines, surface.v_isolines), (6, 4));
     }
 
     #[test]
@@ -6412,6 +6736,7 @@ mod tests {
                 assert_eq!(a.text_data.style_handle, 0x6ae0);
                 assert_eq!(a.embedded_mtext.unwrap().style_handle, 0x6ae1);
                 assert_eq!(a.text_data.value, "first line\\Psecond line");
+                assert_eq!(a.single_line_value.as_deref(), Some("first line"));
                 assert_eq!(a.tag, "TITLE");
                 assert!(a.lock_position);
                 assert_eq!(a.prompt, if definition { "Enter title" } else { "" });
@@ -6801,5 +7126,325 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ── legacy TABLE cell overrides (AcDbTable cell data below R2010) ──
+    //
+    // ODA's Open Design Specification (20.4.96.1): each edge (top, right,
+    // bottom, left) has a color bit 0x40 << i, a line weight bit 0x400 << i
+    // and a visibility bit 0x4000 << i, and an edge set in the virtual edge
+    // byte (RC 178) carries no border data. These encode one text cell that
+    // way, then a sentinel the reader must land on.
+
+    const SENTINEL: i32 = 0x0123_4567;
+
+    fn legacy_cell(
+        dwg: DwgVersion,
+        dxf: DxfVersion,
+        flags: i32,
+        virtual_edge: u8,
+        overrides: impl FnOnce(&mut DwgMergedWriter),
+    ) -> DwgMergedReader {
+        use crate::io::dwg::dwg_reference_type::DwgReferenceType::HardPointer;
+        make_reader(dwg, dxf, |w| {
+            if dwg.r2007_plus() {
+                // The record size, which locates the string stream.
+                w.save_position_for_size();
+            }
+            w.write_bit_short(1); // text cell
+            w.write_byte(0x0F); // edge flags
+            w.write_bit(false); // merged
+            w.write_bit(false); // auto fit
+            w.write_bit_long(1); // merge width
+            w.write_bit_long(1); // merge height
+            w.write_bit_double(0.0); // rotation
+            w.write_handle(HardPointer, 0); // value handle
+            if !dwg.r2007_plus() {
+                w.write_variable_text("cell");
+            }
+            w.write_bit(true); // has override
+            w.write_bit_long(flags);
+            w.write_byte(virtual_edge);
+            overrides(w);
+            if dwg.r2007_plus() {
+                w.write_bit_long(0); // cell flag
+                w.write_bit_long(1); // value flags: no value body
+                w.write_bit_long(4); // string
+                w.write_bit_long(0); // unit type
+                w.write_variable_text(""); // format
+                w.write_variable_text("cell"); // formatted value
+            }
+            w.write_bit_long(SENTINEL);
+        })
+    }
+
+    fn read_legacy_cell(
+        reader: &mut DwgMergedReader,
+        dwg: DwgVersion,
+        dxf: DxfVersion,
+    ) -> CellStyle {
+        if dwg.r2007_plus() {
+            let size = reader.read_raw_long();
+            reader.setup_text_and_handle(size);
+        }
+        let cell = read_table_cell_data(reader, dwg, dxf);
+        assert_eq!(
+            reader.read_bit_long(),
+            SENTINEL,
+            "{dxf:?}: the cell record ends elsewhere"
+        );
+        reader.check_error().expect("cell record");
+        assert_eq!(cell.text_value(), "cell", "{dxf:?}");
+        cell.style.expect("cell style")
+    }
+
+    #[test]
+    fn legacy_cell_edge_visibility_has_its_own_bit() {
+        // Text height, then the visibility of the top, right and left edges,
+        // with no line weight.
+        let flags = 0x20 | 0x4000 | 0x8000 | 0x20000;
+        for (dwg, dxf) in [
+            (DwgVersion::AC18, DxfVersion::AC1018),
+            (DwgVersion::AC21, DxfVersion::AC1021),
+        ] {
+            let mut reader = legacy_cell(dwg, dxf, flags, 0, |w| {
+                w.write_bit_double(2.5);
+                w.write_bit_short(1); // top: invisible
+                w.write_bit_short(0); // right: visible
+                w.write_bit_short(1); // left: invisible
+            });
+            let style = read_legacy_cell(&mut reader, dwg, dxf);
+            assert_eq!(style.override_flags, flags);
+            assert_eq!(style.text_height, 2.5);
+            assert!(style.top_border.invisible, "{dxf:?}: top");
+            assert!(!style.right_border.invisible, "{dxf:?}: right");
+            assert!(!style.bottom_border.invisible, "{dxf:?}: bottom");
+            assert!(style.left_border.invisible, "{dxf:?}: left");
+            for border in [
+                &style.top_border,
+                &style.right_border,
+                &style.bottom_border,
+                &style.left_border,
+            ] {
+                assert_eq!(border.line_weight, LineWeight::ByLayer, "{dxf:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_cell_line_weight_is_read_without_visibility() {
+        let flags = 0x400 | 0x1000; // top and bottom line weights
+        for (dwg, dxf) in [
+            (DwgVersion::AC18, DxfVersion::AC1018),
+            (DwgVersion::AC21, DxfVersion::AC1021),
+        ] {
+            let mut reader = legacy_cell(dwg, dxf, flags, 0, |w| {
+                w.write_bit_short(35);
+                w.write_bit_short(50);
+            });
+            let style = read_legacy_cell(&mut reader, dwg, dxf);
+            assert_eq!(style.top_border.line_weight, LineWeight::from_value(35));
+            assert_eq!(style.bottom_border.line_weight, LineWeight::from_value(50));
+            assert!(!style.top_border.invisible && !style.bottom_border.invisible);
+        }
+    }
+
+    #[test]
+    fn legacy_cell_virtual_edge_carries_no_border_data() {
+        // Color bits on the top and left edges; the top edge is virtual
+        // (its neighbour holds the shared edge), so only the left color is
+        // there.
+        let flags = 0x40 | 0x200;
+        for (dwg, dxf) in [
+            (DwgVersion::AC18, DxfVersion::AC1018),
+            (DwgVersion::AC21, DxfVersion::AC1021),
+        ] {
+            let mut reader = legacy_cell(dwg, dxf, flags, 0x01, |w| {
+                w.write_cm_true_color(&Color::from_index(3));
+            });
+            let style = read_legacy_cell(&mut reader, dwg, dxf);
+            assert_eq!(style.left_border.color, Color::from_index(3), "{dxf:?}");
+            assert_eq!(style.top_border.color, Color::ByBlock, "{dxf:?}");
+        }
+    }
+
+    #[test]
+    fn legacy_cell_virtual_edge_skips_all_three_fields() {
+        // Every field of the virtual bottom edge is flagged, none is stored;
+        // the right edge's visibility follows the text height.
+        let flags = 0x20 | 0x100 | 0x1000 | 0x10000 | 0x8000;
+        for (dwg, dxf) in [
+            (DwgVersion::AC18, DxfVersion::AC1018),
+            (DwgVersion::AC21, DxfVersion::AC1021),
+        ] {
+            let mut reader = legacy_cell(dwg, dxf, flags, 0x04, |w| {
+                w.write_bit_double(1.25);
+                w.write_bit_short(1); // right: invisible
+            });
+            let style = read_legacy_cell(&mut reader, dwg, dxf);
+            assert_eq!(style.text_height, 1.25);
+            assert!(style.right_border.invisible, "{dxf:?}: right");
+            assert!(!style.bottom_border.invisible, "{dxf:?}: bottom");
+            assert_eq!(style.bottom_border.line_weight, LineWeight::ByLayer);
+        }
+    }
+
+    // ── legacy TABLE overrides (BL 93, AcDbTable below R2010) ──
+    //
+    // ODA's Open Design Specification (20.4.96.1): the header suppressed
+    // override (bit 0x0002) is "always true (do not read any data for this)".
+
+    #[test]
+    fn legacy_table_header_suppressed_override_has_no_data() {
+        const SENTINEL: i32 = 0x0123_4567;
+        // Title and header suppressed, both cell margins.
+        let flags = 0x01 | 0x02 | 0x08 | 0x10;
+        for (dwg, dxf) in [
+            (DwgVersion::AC18, DxfVersion::AC1018),
+            (DwgVersion::AC21, DxfVersion::AC1021),
+        ] {
+            let mut reader = make_reader(dwg, dxf, |w| {
+                w.write_bit_long(flags);
+                w.write_bit(true); // title suppressed
+                w.write_bit_double(0.0864); // horizontal cell margin
+                w.write_bit_double(0.0432); // vertical cell margin
+                w.write_bit_long(SENTINEL);
+            });
+            let value = read_legacy_table_style_override(&mut reader);
+            assert_eq!(reader.read_bit_long(), SENTINEL, "{dxf:?}");
+            reader.check_error().expect("table overrides");
+            assert_eq!(value.flags, flags);
+            assert_eq!(value.title_suppressed, Some(true));
+            assert_eq!(value.header_suppressed, Some(true), "{dxf:?}");
+            assert_eq!(value.horizontal_cell_margin, Some(0.0864), "{dxf:?}");
+            assert_eq!(value.vertical_cell_margin, Some(0.0432), "{dxf:?}");
+        }
+    }
+
+    /// The fields of an R2004 VIEWPORT up to its frozen layer count, then
+    /// `count`, then the rest of the record.
+    fn viewport_record(count: i32) -> DwgMergedReader {
+        make_reader(DwgVersion::AC18, DxfVersion::AC1018, |w| {
+            w.write_3bit_double(Vector3::ZERO); // center
+            w.write_bit_double(10.0); // width
+            w.write_bit_double(10.0); // height
+            w.write_3bit_double(Vector3::ZERO); // view target
+            w.write_3bit_double(Vector3::new(0.0, 0.0, 1.0)); // view direction
+            for _ in 0..6 {
+                // twist, view height, lens, front and back clip, snap angle
+                w.write_bit_double(0.0);
+            }
+            for _ in 0..4 {
+                // view center, snap base, snap spacing, grid spacing
+                w.write_2raw_double(Vector2::new(0.0, 0.0));
+            }
+            w.write_bit_short(100); // circle sides
+            w.write_bit_long(count); // frozen layer count
+            w.write_bit_long(0); // status flags
+            w.write_variable_text(""); // style sheet
+            w.write_byte(0); // render mode
+            w.write_bit(false); // UCS at origin
+            w.write_bit(false); // UCS per viewport
+            for _ in 0..3 {
+                // UCS origin, x axis, y axis
+                w.write_3bit_double(Vector3::ZERO);
+            }
+            w.write_bit_double(0.0); // UCS elevation
+            w.write_bit_short(0); // UCS ortho type
+            w.write_bit_short(0); // shade plot mode
+        })
+    }
+
+    #[test]
+    fn a_viewport_frozen_layer_count_within_the_record_reads() {
+        let mut reader = viewport_record(2);
+        let data = read_viewport(&mut reader, DwgVersion::AC18, DxfVersion::AC1018);
+        assert_eq!(data.frozen_layer_count, 2);
+        assert!(!reader.has_error());
+    }
+
+    /// A count larger than the bits the record has left is damaged: the
+    /// document builder would otherwise read that many handles past the
+    /// record's end (up to two billion).
+    #[test]
+    fn a_viewport_frozen_layer_count_past_the_record_is_rejected() {
+        let mut reader = viewport_record(2_000_000_000);
+        let data = read_viewport(&mut reader, DwgVersion::AC18, DxfVersion::AC1018);
+        assert_eq!(data.frozen_layer_count, 0);
+        assert!(reader.has_error());
+    }
+}
+
+#[cfg(test)]
+mod wire_transform_tests {
+    use super::*;
+    use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
+    use crate::io::dwg::dwg_version::DwgVersion;
+    use crate::types::DxfVersion;
+
+    /// A 3DSOLID wire with a transform stores its scale as one BD, as
+    /// AutoCAD writes it. Reading three BDs there ate the next wire's bits;
+    /// real R2018 solids with an isoline cache then failed with "Invalid DWG
+    /// array count".
+    #[test]
+    fn wire_transform_scale_is_a_single_double() {
+        let mut writer = DwgMergedWriter::new(DwgVersion::AC24, DxfVersion::AC1032);
+        writer.write_byte(1); // wire type
+        writer.write_bit_long(7); // selection marker
+        writer.write_bit_short(256); // colour
+        writer.write_bit_long(3); // ACIS index
+        writer.write_bit_long(1); // one point
+        writer.write_3bit_double(Vector3::new(1.0, 2.0, 3.0));
+        writer.write_bit(true); // transform present
+        writer.write_3bit_double(Vector3::UNIT_X);
+        writer.write_3bit_double(Vector3::UNIT_Y);
+        writer.write_3bit_double(Vector3::UNIT_Z);
+        writer.write_3bit_double(Vector3::new(10.0, 20.0, 30.0));
+        writer.write_bit_double(2.5); // scale
+        writer.write_bit(true); // rotation
+        writer.write_bit(false); // reflection
+        writer.write_bit(false); // shear
+        writer.write_bit_long(12345); // whatever follows the wire
+        let data = writer.merge();
+        let start = writer.handle_start_bits();
+        let mut reader = DwgMergedReader::new(data, DxfVersion::AC1032, start);
+
+        let wire = read_wire(&mut reader, false);
+        assert_eq!(wire.scale, Vector3::new(2.5, 2.5, 2.5));
+        assert_eq!(wire.translation, Vector3::new(10.0, 20.0, 30.0));
+        assert!(wire.has_rotation && !wire.has_reflection && !wire.has_shear);
+        assert_eq!(reader.read_bit_long(), 12345, "the next field is intact");
+    }
+
+    /// One wire without a transform, its colour written as `colour`.
+    fn wire_bits(
+        dwg: DwgVersion,
+        dxf: DxfVersion,
+        colour: impl Fn(&mut DwgMergedWriter),
+    ) -> DwgMergedReader {
+        let mut writer = DwgMergedWriter::new(dwg, dxf);
+        writer.write_byte(1); // wire type
+        writer.write_bit_long(7); // selection marker
+        colour(&mut writer);
+        writer.write_bit_long(3); // ACIS index
+        writer.write_bit_long(2); // two points
+        writer.write_3bit_double(Vector3::new(1.0, 2.0, 3.0));
+        writer.write_3bit_double(Vector3::new(4.0, 5.0, 6.0));
+        writer.write_bit(false); // no transform
+        writer.write_bit_long(12345); // whatever follows the wire
+        let data = writer.merge();
+        let start = writer.handle_start_bits();
+        DwgMergedReader::new(data, dxf, start)
+    }
+
+    #[test]
+    fn wire_colour_is_a_bit_short_before_r2004() {
+        let mut reader = wire_bits(DwgVersion::AC15, DxfVersion::AC1015, |w| {
+            w.write_bit_short(256)
+        });
+        let wire = read_wire(&mut reader, false);
+        assert_eq!(wire.color, Color::ByLayer);
+        assert_eq!(wire.acis_index, 3);
+        assert_eq!(reader.read_bit_long(), 12345, "next field");
     }
 }

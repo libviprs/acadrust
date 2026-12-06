@@ -73,6 +73,12 @@ pub struct VisualStyle {
     /// complete raw object record, makes visual styles editable and portable
     /// across DWG versions without silently resetting the unexposed fields.
     pub properties: Vec<VisualStyleProperty>,
+    /// Whether the 2010+ part of `properties` was restored from the style's
+    /// `ACAD_XREC_ROUNDTRIP` record (a style read from a pre-2010 file). Only
+    /// then is that record a stand-in for the properties, folded into the
+    /// style when a 2010+ DWG is written; a record next to properties the
+    /// style held itself is written as it is.
+    pub restored_from_roundtrip: bool,
 }
 
 impl VisualStyle {
@@ -94,6 +100,7 @@ impl VisualStyle {
             internal_use_only: false,
             extended_lighting_model: 2,
             properties: Vec::new(),
+            restored_from_roundtrip: false,
         }
     }
 
@@ -426,6 +433,7 @@ impl VisualStyle {
         }
         if found {
             self.properties = properties;
+            self.restored_from_roundtrip = true;
         }
         found
     }
@@ -869,9 +877,11 @@ pub struct GeoData {
     pub civil_unknown_flag1: bool,
     pub civil_zero_point1: Vector2,
     pub civil_zero_point2: Vector2,
-    pub civil_unknown_flag2: bool,
     pub civil_north_angle_degrees: f64,
     pub civil_north_angle_radians: f64,
+    /// DWG class-version-1 payload after the projection radius, kept as
+    /// read (raw 64-bit words) so a save writes the record back whole.
+    pub civil_trailing_words: Vec<u64>,
 }
 
 impl GeoData {
@@ -918,9 +928,9 @@ impl GeoData {
             civil_unknown_flag1: false,
             civil_zero_point1: Vector2::default(),
             civil_zero_point2: Vector2::default(),
-            civil_unknown_flag2: false,
             civil_north_angle_degrees: 0.0,
             civil_north_angle_radians: 0.0,
+            civil_trailing_words: Vec::new(),
         }
     }
 }

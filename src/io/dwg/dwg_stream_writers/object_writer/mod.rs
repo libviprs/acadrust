@@ -57,7 +57,8 @@ pub(crate) fn paper_space_block_handle(document: &CadDocument) -> Handle {
 }
 
 /// Reserve the bare paper-space name for the active record without colliding
-/// with other layouts. Anonymous names retain their native ordinal encoding.
+/// with other layouts. An anonymous name is stored bare (`*U`), as AutoCAD
+/// stores it in the BLOCK_HEADER; the BLOCK marker keeps the number.
 fn dwg_block_name<'a>(
     document: &'a CadDocument,
     record: &'a BlockRecord,
@@ -151,6 +152,9 @@ pub struct DwgObjectWriter<'a> {
     /// Populated before writing any table controls so controls and records agree.
     #[allow(dead_code)]
     pub(super) linetype_handles: std::collections::HashMap<String, Handle>,
+    /// Layer handle written for each entity layer name, as spelled on the
+    /// entity; filled by `entity_layer_handle` on first use.
+    pub(super) entity_layer_handles: foldhash::HashMap<String, Handle>,
     /// Cached fallback for owners without a direct extension-dictionary handle.
     pub(super) xdic_owner_index: std::sync::Arc<std::collections::HashMap<Handle, Handle>>,
     pub(super) block_users: std::sync::Arc<std::collections::HashMap<Handle, Vec<Handle>>>,
@@ -303,6 +307,7 @@ impl<'a> DwgObjectWriter<'a> {
             class_counts_complete: true,
             owner_overrides: std::collections::HashMap::new(),
             linetype_handles: std::collections::HashMap::new(),
+            entity_layer_handles: foldhash::HashMap::default(),
             xdic_owner_index: std::sync::Arc::new(Self::build_xdic_owner_index(document)),
             block_users: std::sync::Arc::new(Self::build_block_users(document)),
             entity_modes: std::sync::Arc::new(Self::build_entity_modes(
@@ -367,8 +372,16 @@ impl<'a> DwgObjectWriter<'a> {
                 for a in &i.attributes { s.insert(a.common.handle.value()); }
                 if let Some(h) = i.seqend_handle { s.insert(h.value()); }
             }
+            if let EntityType::Polyline2D(p) = e {
+                s.extend(p.vertices.iter().map(|v| v.handle.value()));
+                if let Some(h) = p.seqend_handle { s.insert(h.value()); }
+            }
         }
-        for h in document.objects.keys() { s.insert(h.value()); }
+        for (h, object) in &document.objects {
+            if !document.is_orphan_dimension_association(object) {
+                s.insert(h.value());
+            }
+        }
         macro_rules! tbl { ($t:expr) => { s.insert($t.handle().value()); for x in $t.iter() { s.insert(x.handle().value()); } } }
         tbl!(document.layers); tbl!(document.line_types); tbl!(document.text_styles); tbl!(document.block_records);
         tbl!(document.dim_styles); tbl!(document.app_ids); tbl!(document.views); tbl!(document.vports); tbl!(document.ucss);
@@ -1023,12 +1036,15 @@ impl<'a> DwgObjectWriter<'a> {
             .iter()
             .map(|s| s.clone())
             .collect();
+        let shape_files = crate::io::dwg::dwg_writer::unnamed_shape_styles(self.document);
         for style in &entries {
-            self.write_text_style(style);
+            self.write_text_style(style, shape_files.contains(&style.handle));
         }
     }
 
-    fn write_text_style(&mut self, style: &crate::tables::TextStyle) {
+    /// `as_shape_file`: an unnamed STYLE that linetype shape segments draw
+    /// from, written with the shape-file flag (#370).
+    fn write_text_style(&mut self, style: &crate::tables::TextStyle, as_shape_file: bool) {
         let mut eed: Vec<(u64, Vec<u8>)> = self
             .annotative_eed_block_for_handle(style.handle, style.annotative)
             .into_iter()
@@ -1062,7 +1078,7 @@ impl<'a> DwgObjectWriter<'a> {
         self.write_xref_dependant_bit_value(style.xref_dependent);
 
         // Shape file flag
-        self.writer.write_bit(style.is_shape_file);
+        self.writer.write_bit(style.is_shape_file || as_shape_file);
         // Vertical flag
         self.writer.write_bit(style.is_vertical);
 
@@ -1780,7 +1796,7 @@ impl<'a> DwgObjectWriter<'a> {
             self.writer.write_bit_double(ds.dimfxl);
             // DIMJOGANG BD 50 — clamp to valid range [5°..90°]
             self.writer
-                .write_bit_double(ds.dimjogang.clamp(0.0873, 1.5708));
+                .write_bit_double(ds.dimjogang.clamp(0.0873, std::f64::consts::FRAC_PI_2));
             // DIMTFILL BS 69
             self.writer.write_bit_short(ds.dimtfill);
             // DIMTFILLCLR CMC 70
@@ -2183,6 +2199,7 @@ impl<'a> DwgObjectWriter<'a> {
             live_handles: self.live_handles.clone(),
             owner_overrides: std::collections::HashMap::new(),
             linetype_handles: std::collections::HashMap::new(),
+            entity_layer_handles: foldhash::HashMap::default(),
         };
         for handle in handles {
             if let Some(&idx) = worker.document.entity_index.get(handle) {
@@ -2474,11 +2491,15 @@ impl<'a> DwgObjectWriter<'a> {
             &common.edge_visual_style_handle,
         );
 
-        self.writer.write_variable_text(dwg_block_name(
-            self.document,
-            record,
-            self.paper_space_block_handle,
-        ));
+        // An anonymous header stores the bare name (`*U`); its marker keeps the
+        // number (`*U2`), as AutoCAD writes them, so readers that name a
+        // definition after its marker can tell the definitions apart.
+        let marker_name = if record.flags.anonymous && record.name.starts_with('*') {
+            record.name.as_str()
+        } else {
+            dwg_block_name(self.document, record, self.paper_space_block_handle)
+        };
+        self.writer.write_variable_text(marker_name);
 
         self.register_object(common.handle);
     }
@@ -2902,14 +2923,14 @@ mod registered_class_proxy_tests {
             .unwrap();
         doc.objects.insert(
             OBJECT,
-            ObjectType::RegisteredClass(RegisteredClassObject {
+            ObjectType::RegisteredClass(Box::new(RegisteredClassObject {
                 handle: OBJECT,
                 owner: doc.header.named_objects_dict_handle,
                 dxf_name: OBJECT_CLASS.0.to_string(),
                 cpp_class_name: OBJECT_CLASS.1.to_string(),
                 properties: properties(),
                 ..Default::default()
-            }),
+            })),
         );
         (doc, entity)
     }

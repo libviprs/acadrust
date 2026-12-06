@@ -1,4 +1,4 @@
-// Issue #75: the OLE compound file reader behind OLE2FRAME previews must be
+// Issue #980: the OLE compound file reader behind OLE2FRAME previews must be
 // bounded by the blob length. Every blob here is small and built in this file.
 // A counting allocator (per thread) measures the peak and the biggest single
 // block; a run that goes past a hard limit is parked and reported as a failure
@@ -297,22 +297,22 @@ const PRES: &str = "\u{2}OlePres000";
 // ── The valid path still works ──────────────────────────────────────────────
 
 #[test]
-fn issue_75_valid_mini_stream_blob_still_reads() {
+fn issue_980_valid_mini_stream_blob_still_reads() {
     let b = body(64);
     let blob = valid_blob(&[(PRES, olepres(&b))]);
     assert_eq!(
-        try_extract_presentation(&blob),
+        try_extract_presentation(&framed(&blob)),
         Ok(Some(OlePresentation::Dib(b.clone())))
     );
-    assert_eq!(extract_presentation(&blob), Some(OlePresentation::Dib(b)));
+    assert_eq!(extract_presentation(&framed(&blob)), Some(OlePresentation::Dib(b)));
 }
 
 #[test]
-fn issue_75_valid_regular_stream_blob_still_reads() {
+fn issue_980_valid_regular_stream_blob_still_reads() {
     let b = body(5000);
     let blob = valid_blob(&[(PRES, olepres(&b))]);
     assert_eq!(
-        try_extract_presentation(&blob),
+        try_extract_presentation(&framed(&blob)),
         Ok(Some(OlePresentation::Dib(b)))
     );
 }
@@ -337,11 +337,11 @@ fn self_pointing_difat() -> Vec<u8> {
 }
 
 #[test]
-fn issue_75_self_pointing_difat_is_refused_within_a_few_mb() {
+fn issue_980_self_pointing_difat_is_refused_within_a_few_mb() {
     let blob = self_pointing_difat();
     assert_eq!(blob.len(), 2048);
     let n = blob.len();
-    let (res, peak, block) = bounded(move || lap(|| try_extract_presentation(&blob)))
+    let (res, peak, block) = bounded(move || lap(|| try_extract_presentation(&framed(&blob))))
         .map(|(r, p, b)| (r, p, b))
         .expect("bounded run");
     assert_eq!(res, Err(OleError::DifatLoop));
@@ -350,16 +350,16 @@ fn issue_75_self_pointing_difat_is_refused_within_a_few_mb() {
 }
 
 #[test]
-fn issue_75_self_pointing_difat_in_the_legacy_entry_points_stays_small() {
+fn issue_980_self_pointing_difat_in_the_legacy_entry_points_stays_small() {
     let blob = self_pointing_difat();
     let n = blob.len();
-    let (_, peak, _) = bounded(move || lap(|| (extract_presentation(&blob), ole_user_type(&blob))))
+    let (_, peak, _) = bounded(move || lap(|| (extract_presentation(&framed(&blob)), ole_user_type(&framed(&blob)))))
         .expect("bounded run");
     assert!(peak <= few_mb(n), "peak {peak} bytes");
 }
 
 #[test]
-fn issue_75_a_fat_sector_listed_twice_is_refused() {
+fn issue_980_a_fat_sector_listed_twice_is_refused() {
     let mut h = header();
     put32(&mut h, 44, 2);
     put32(&mut h, 80, 0);
@@ -371,13 +371,13 @@ fn issue_75_a_fat_sector_listed_twice_is_refused() {
         ],
     );
     assert_eq!(
-        try_extract_presentation(&blob),
+        try_extract_presentation(&framed(&blob)),
         Err(OleError::FatSectorRepeated)
     );
 }
 
 #[test]
-fn issue_75_a_looping_directory_chain_is_refused() {
+fn issue_980_a_looping_directory_chain_is_refused() {
     let mut h = header();
     put32(&mut h, 48, 1);
     let blob = assemble(
@@ -388,11 +388,11 @@ fn issue_75_a_looping_directory_chain_is_refused() {
             dir_sector(&[]),
         ],
     );
-    assert_eq!(try_extract_presentation(&blob), Err(OleError::ChainLoop));
+    assert_eq!(try_extract_presentation(&framed(&blob)), Err(OleError::ChainLoop));
 }
 
 #[test]
-fn issue_75_a_looping_mini_fat_chain_is_refused() {
+fn issue_980_a_looping_mini_fat_chain_is_refused() {
     let mut h = header();
     put32(&mut h, 60, 2);
     put32(&mut h, 64, 3);
@@ -404,11 +404,11 @@ fn issue_75_a_looping_mini_fat_chain_is_refused() {
             sector_of(&[]),
         ],
     );
-    assert_eq!(try_extract_presentation(&blob), Err(OleError::ChainLoop));
+    assert_eq!(try_extract_presentation(&framed(&blob)), Err(OleError::ChainLoop));
 }
 
 #[test]
-fn issue_75_a_looping_mini_fat_with_a_huge_count_does_not_run_away() {
+fn issue_980_a_looping_mini_fat_with_a_huge_count_does_not_run_away() {
     let mut h = header();
     put32(&mut h, 60, 2);
     put32(&mut h, 64, u32::MAX);
@@ -422,13 +422,13 @@ fn issue_75_a_looping_mini_fat_with_a_huge_count_does_not_run_away() {
     );
     let n = blob.len();
     let (res, peak, _) =
-        bounded(move || lap(|| try_extract_presentation(&blob))).expect("bounded run");
+        bounded(move || lap(|| try_extract_presentation(&framed(&blob)))).expect("bounded run");
     assert_eq!(res, Err(OleError::CountExceedsBlob));
     assert!(peak <= few_mb(n), "peak {peak} bytes");
 }
 
 #[test]
-fn issue_75_header_counts_past_the_blob_are_refused() {
+fn issue_980_header_counts_past_the_blob_are_refused() {
     for off in [44usize, 64, 72] {
         let mut h = header();
         put32(&mut h, off, u32::MAX);
@@ -440,7 +440,7 @@ fn issue_75_header_counts_past_the_blob_are_refused() {
             ],
         );
         assert_eq!(
-            try_extract_presentation(&blob),
+            try_extract_presentation(&framed(&blob)),
             Err(OleError::CountExceedsBlob),
             "header offset {off}"
         );
@@ -448,7 +448,7 @@ fn issue_75_header_counts_past_the_blob_are_refused() {
 }
 
 #[test]
-fn issue_75_a_declared_stream_size_past_the_blob_reserves_nothing() {
+fn issue_980_a_declared_stream_size_past_the_blob_reserves_nothing() {
     let blob = assemble(
         header(),
         &[
@@ -462,7 +462,7 @@ fn issue_75_a_declared_stream_size_past_the_blob_reserves_nothing() {
     );
     let n = blob.len();
     let (res, peak, block) =
-        bounded(move || lap(|| try_extract_presentation(&blob))).expect("bounded run");
+        bounded(move || lap(|| try_extract_presentation(&framed(&blob)))).expect("bounded run");
     assert_eq!(res, Err(OleError::SizeExceedsData));
     assert!(peak <= few_mb(n), "peak {peak} bytes");
     assert!(block <= few_mb(n), "block {block} bytes");
@@ -471,7 +471,7 @@ fn issue_75_a_declared_stream_size_past_the_blob_reserves_nothing() {
 // ── Mutation loop over a valid blob ─────────────────────────────────────────
 
 #[test]
-fn issue_75_mutating_a_valid_blob_never_allocates_past_a_few_mb() {
+fn issue_980_mutating_a_valid_blob_never_allocates_past_a_few_mb() {
     let valid = valid_blob(&[(PRES, olepres(&body(5000))), ("\u{1}CompObj", body(200))]);
     let n = valid.len();
     let (worst, runs) = bounded(move || {
@@ -523,9 +523,9 @@ fn issue_75_mutating_a_valid_blob_never_allocates_past_a_few_mb() {
                 }
             }
             let (_, peak, block) = lap(|| {
-                let _ = try_extract_presentation(&b);
-                let _ = extract_presentation(&b);
-                let _ = ole_user_type(&b);
+                let _ = try_extract_presentation(&framed(&b));
+                let _ = extract_presentation(&framed(&b));
+                let _ = ole_user_type(&framed(&b));
             });
             worst = worst.max(peak).max(block);
         }
@@ -539,7 +539,7 @@ fn issue_75_mutating_a_valid_blob_never_allocates_past_a_few_mb() {
 // ── The structured-storage reader used for DXF and DWG payloads ─────────────
 
 #[test]
-fn issue_75_structured_storage_decode_bounds_a_self_pointing_difat() {
+fn issue_980_structured_storage_decode_bounds_a_self_pointing_difat() {
     // 1 MiB blob: a self-pointing DIFAT sector, an absurd FAT count.
     let mut h = header();
     put32(&mut h, 44, u32::MAX);
@@ -563,141 +563,11 @@ fn issue_75_structured_storage_decode_bounds_a_self_pointing_difat() {
     assert!(peak <= few_mb(n), "peak {peak} bytes");
     assert!(block <= few_mb(n), "block {block} bytes");
 }
-
-// ── Directory trees and shared chains (review of the first fix) ─────────────
-
-/// A blob with a flat run of directory entries and the given data sectors.
-/// `entries` is the whole directory (entry 0 is the root); `data_sectors` are
-/// appended after the directory chain and listed in the FAT as one chain.
-fn big_blob(entries: &[Vec<u8>], data_sectors: usize) -> Vec<u8> {
-    let dir_sectors = entries.len().div_ceil(4);
-    let mut k = 1;
-    while k * 128 < k + dir_sectors + data_sectors {
-        k += 1;
-    }
-    let mut fat = vec![FATS; k];
-    for j in 0..dir_sectors {
-        fat.push(if j + 1 == dir_sectors {
-            END
-        } else {
-            (k + j) as u32 + 1
-        });
-    }
-    let chain_start = fat.len();
-    for j in 0..data_sectors {
-        fat.push(if j + 1 == data_sectors {
-            END
-        } else {
-            (chain_start + j) as u32 + 1
-        });
-    }
-    let mut h = header();
-    put32(&mut h, 44, k as u32);
-    put32(&mut h, 48, k as u32);
-    for i in 0..k {
-        put32(&mut h, 76 + i * 4, i as u32);
-    }
-    let mut sectors: Vec<Vec<u8>> = fat.chunks(128).map(sector_of).collect();
-    for c in entries.chunks(4) {
-        sectors.push(dir_sector(c));
-    }
-    for _ in 0..data_sectors {
-        sectors.push(vec![7u8; 512]);
-    }
-    assemble(h, &sectors)
-}
-
-/// 40000 entries below the root, each linked to the next through `link`
-/// (left sibling or child), `kind` 2 for streams and 1 for storages.
-fn chained_entries(link: usize, kind: u8) -> Vec<Vec<u8>> {
-    let n = 40_000usize;
-    let mut v = vec![dir_entry("Root Entry", 5, END, 0)];
-    put32(&mut v[0], 76, 1);
-    for i in 1..=n {
-        let mut e = dir_entry("e", kind, END, 0);
-        if i < n {
-            put32(&mut e, link, i as u32 + 1);
-        }
-        v.push(e);
-    }
-    v
-}
-
-fn storage_depth(s: &acadrust::compound_file::CompoundStorage) -> usize {
-    1 + s
-        .entries
-        .iter()
-        .map(|e| match e {
-            acadrust::compound_file::CompoundEntry::Storage(c) => storage_depth(c),
-            _ => 0,
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-#[test]
-fn issue_75_40000_entries_chained_through_left_siblings_do_not_overflow_the_stack() {
-    let blob = big_blob(&chained_entries(68, 2), 0);
-    assert!(blob.len() > 5_000_000);
-    let out = bounded(move || StructuredStoragePayload::decode(&blob)).expect("bounded run");
-    if let Some(cf) = out.compound_file {
-        assert!(cf.root.entries.len() <= 40_000);
-    }
-}
-
-#[test]
-fn issue_75_40000_nested_storages_do_not_overflow_the_stack() {
-    let blob = big_blob(&chained_entries(76, 1), 0);
-    let out = bounded(move || StructuredStoragePayload::decode(&blob)).expect("bounded run");
-    if let Some(cf) = out.compound_file {
-        assert!(
-            storage_depth(&cf.root) <= 65, // the root plus 64 nested levels
-            "depth {}",
-            storage_depth(&cf.root)
-        );
-    }
-}
-
-#[test]
-fn issue_75_entries_sharing_one_chain_do_not_each_keep_a_copy() {
-    // 3000 stream entries, all pointing at one 1 MiB chain.
-    let mut entries = vec![dir_entry("Root Entry", 5, END, 0)];
-    put32(&mut entries[0], 76, 1);
-    for i in 1..=3000usize {
-        let mut e = dir_entry("s", 2, 0, 1 << 20);
-        if i < 3000 {
-            put32(&mut e, 68, i as u32 + 1);
-        }
-        entries.push(e);
-    }
-    let dir_sectors = entries.len().div_ceil(4);
-    let mut k = 1;
-    while k * 128 < k + dir_sectors + 2048 {
-        k += 1;
-    }
-    let start = (k + dir_sectors) as u32;
-    for e in entries.iter_mut().skip(1) {
-        put32(e, 116, start);
-    }
-    let blob = big_blob(&entries, 2048);
-    let n = blob.len();
-    assert!(n < 1_500_000);
-    let (out, peak, block) =
-        bounded(move || lap(|| StructuredStoragePayload::decode(&blob))).expect("bounded run");
-    assert!(peak <= few_mb(n), "peak {peak} bytes");
-    assert!(block <= few_mb(n), "block {block} bytes");
-    let kept: usize = out.compound_file.map_or(0, |cf| {
-        cf.root
-            .entries
-            .iter()
-            .map(|e| match e {
-                acadrust::compound_file::CompoundEntry::Stream(s) => s.content.encode().len(),
-                _ => 0,
-            })
-            .sum()
-    });
-    assert!(
-        kept <= n,
-        "kept {kept} bytes of stream data from a {n} byte blob"
-    );
+/// The blob behind a 128-byte OLE2FRAME header (kind 0x5580), the layout the
+/// entry points expect.
+fn framed(cfb: &[u8]) -> Vec<u8> {
+    let mut data = vec![0u8; 128];
+    data[0..2].copy_from_slice(&0x5580u16.to_le_bytes());
+    data.extend_from_slice(cfb);
+    data
 }

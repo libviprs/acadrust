@@ -14,18 +14,18 @@ fn count(value: i32, reader: &DwgMergedReader) -> usize {
 /// MENTALRAYRENDERSETTINGS (its body starts right after `display_index`;
 /// consuming a bit there shifted every following field) nor for
 /// RAPIDRTRENDERSETTINGS, which stores the flag after its own fields.
+///
+/// Only plain RENDERSETTINGS stores its class version one higher from R2013
+/// on (the same objects that carry the flag); MENTALRAYRENDERSETTINGS and
+/// RAPIDRTRENDERSETTINGS keep the stored value in every version.
 fn read_render_settings(
     reader: &mut DwgMergedReader,
-    version: DwgVersion,
-    dxf_version: DxfVersion,
     rapid_rt: bool,
     read_predefined_bit: bool,
 ) -> RenderSettings {
     let stored_version = reader.read_bit_long();
     RenderSettings {
-        class_version: if rapid_rt && dxf_version == DxfVersion::AC1027 {
-            stored_version + 1
-        } else if !rapid_rt && version.r2013_plus(dxf_version) {
+        class_version: if !rapid_rt && read_predefined_bit {
             stored_version - 1
         } else {
             stored_version
@@ -173,21 +173,7 @@ fn read_view_rep_sketch_geometry(
     }
 }
 
-fn read_view_rep(reader: &mut DwgMergedReader) -> ViewRep {
-    let header_values = [
-        reader.read_bit_long(),
-        reader.read_bit_long(),
-        reader.read_bit_long(),
-        reader.read_bit_long(),
-        reader.read_bit_long(),
-    ];
-    let name = reader.read_variable_text();
-    let scale = reader.read_bit_long();
-    let header_status = reader.read_bit_long();
-    let description = reader.read_variable_text();
-    let source_id = reader.read_bit_long_long();
-    let source_enabled = reader.read_bit();
-    let source_version = reader.read_bit_long();
+fn read_view_rep_model(reader: &mut DwgMergedReader) -> ViewRepModelGeometry {
     let model_id = reader.read_bit_long_long();
     let guid = read_view_rep_guid(reader);
     let marker = reader.read_byte();
@@ -224,6 +210,41 @@ fn read_view_rep(reader: &mut DwgMergedReader) -> ViewRep {
             geometry,
             final_flag,
         });
+    }
+    ViewRepModelGeometry {
+        model_id,
+        guid,
+        marker,
+        transform,
+        transform_version,
+        database_id,
+        geometry_version,
+        geometry_marker,
+        sketches,
+    }
+}
+
+fn read_view_rep(reader: &mut DwgMergedReader) -> ViewRep {
+    let header_values = [
+        reader.read_bit_long(),
+        reader.read_bit_long(),
+        reader.read_bit_long(),
+        reader.read_bit_long(),
+        reader.read_bit_long(),
+    ];
+    let name = reader.read_variable_text();
+    let scale = reader.read_bit_long();
+    let header_status = reader.read_bit_long();
+    let description = reader.read_variable_text();
+    let source_id = reader.read_bit_long_long();
+    let source_enabled = reader.read_bit();
+    let source_version = reader.read_bit_long();
+    // `source_version` counts the model geometry blocks; the record always
+    // carries the first one.
+    let first = read_view_rep_model(reader);
+    let mut more_models = Vec::new();
+    for _ in 0..count(source_version.saturating_sub(1), reader) {
+        more_models.push(read_view_rep_model(reader));
     }
     let related_objects = [read_view_rep_handle(reader), read_view_rep_handle(reader)];
     let source_manager = read_view_rep_handle(reader);
@@ -292,15 +313,16 @@ fn read_view_rep(reader: &mut DwgMergedReader) -> ViewRep {
         source_id,
         source_enabled,
         source_version,
-        model_id,
-        guid,
-        marker,
-        transform,
-        transform_version,
-        database_id,
-        geometry_version,
-        geometry_marker,
-        sketches,
+        model_id: first.model_id,
+        guid: first.guid,
+        marker: first.marker,
+        transform: first.transform,
+        transform_version: first.transform_version,
+        database_id: first.database_id,
+        geometry_version: first.geometry_version,
+        geometry_marker: first.geometry_marker,
+        sketches: first.sketches,
+        more_models,
         related_objects,
         source_manager,
         owned_objects,
@@ -404,7 +426,7 @@ pub fn read_class_object_data(
             let references = [read_view_rep_handle(reader), read_view_rep_handle(reader)];
             let tail_values = [reader.read_bit_long(), reader.read_bit_long()];
             let orientation = read_view_rep_handle(reader);
-            ClassObjectData::ViewRepModelSpaceSource(ViewRepModelSpaceSource {
+            ClassObjectData::ViewRepModelSpaceSource(Box::new(ViewRepModelSpaceSource {
                 enabled,
                 header_values,
                 transform,
@@ -415,24 +437,28 @@ pub fn read_class_object_data(
                 references,
                 tail_values,
                 orientation,
+            }))
+        }
+        "ACDBVIEWREP" => ClassObjectData::ViewRep(Box::new(read_view_rep(reader))),
+        "ACDBVIEWREPSOURCEMGR" => {
+            let has_source = reader.read_bit();
+            // The handle stream carries the source only when there is one.
+            let source = if has_source {
+                Handle::from(reader.read_handle())
+            } else {
+                Handle::NULL
+            };
+            ClassObjectData::ViewRepSourceManager(ViewRepSourceManager {
+                has_source,
+                source,
+                status: reader.read_bit_long(),
             })
         }
-        "ACDBVIEWREP" => ClassObjectData::ViewRep(read_view_rep(reader)),
-        "ACDBVIEWREPSOURCEMGR" => ClassObjectData::ViewRepSourceManager(ViewRepSourceManager {
-            has_source: reader.read_bit(),
-            source: Handle::from(reader.read_handle()),
-            status: reader.read_bit_long(),
-        }),
-        "ACDBVIEWREPSTANDARD" => ClassObjectData::ViewRepStandard(ViewRepStandard {
-            values: [
-                reader.read_bit_long(),
-                reader.read_bit_long(),
-                reader.read_bit_long(),
-                reader.read_bit_long(),
-                reader.read_bit_long(),
-                reader.read_bit_long(),
-            ],
-        }),
+        "ACDBVIEWREPSTANDARD" => {
+            let mut values = [0; 6];
+            values[..ViewRepStandard::stored_len(dxf_version)].fill_with(|| reader.read_bit_long());
+            ClassObjectData::ViewRepStandard(ViewRepStandard { values })
+        }
         "ACDBVIEWREPORIENTATIONDEF" => ClassObjectData::ViewRepOrientationDefinition,
         "ACDBVIEWREPORIENTATION" => ClassObjectData::ViewRepOrientation(ViewRepOrientation {
             camera: reader.read_3bit_double(),
@@ -497,14 +523,14 @@ pub fn read_class_object_data(
             let inline_size = usize::try_from(data_size)
                 .ok()
                 .filter(|&size| (size as i64).saturating_mul(8) <= reader.main_remaining_bits());
-            ClassObjectData::VbaProject(VbaProject {
+            ClassObjectData::VbaProject(Box::new(VbaProject {
                 storage: match inline_size {
                     Some(size) => crate::compound_file::StructuredStoragePayload::decode(
                         &reader.read_bytes(size),
                     ),
                     None => crate::compound_file::StructuredStoragePayload::default(),
                 },
-            })
+            }))
         }
         "SECTION_MANAGER" => {
             let is_live = reader.read_bit();
@@ -594,14 +620,12 @@ pub fn read_class_object_data(
         }),
         "RENDERSETTINGS" => ClassObjectData::RenderSettings(read_render_settings(
             reader,
-            version,
-            dxf_version,
             false,
             version.r2013_plus(dxf_version),
         )),
         "MENTALRAYRENDERSETTINGS" => {
-            let base = read_render_settings(reader, version, dxf_version, false, false);
-            ClassObjectData::MentalRayRenderSettings(MentalRayRenderSettings {
+            let base = read_render_settings(reader, false, false);
+            ClassObjectData::MentalRayRenderSettings(Box::new(MentalRayRenderSettings {
                 base,
                 version: reader.read_bit_long(),
                 sampling_min: reader.read_bit_long(),
@@ -654,10 +678,10 @@ pub fn read_class_object_data(
                 memory_limit: reader.read_bit_long(),
                 diagnostics_samples_mode: reader.read_bit(),
                 energy_multiplier: reader.read_bit_double(),
-            })
+            }))
         }
         "RAPIDRTRENDERSETTINGS" => {
-            let mut base = read_render_settings(reader, version, dxf_version, true, false);
+            let mut base = read_render_settings(reader, true, false);
             let rapid_version = reader.read_bit_long();
             let render_target = reader.read_bit_long();
             let render_level = reader.read_bit_long();
@@ -726,7 +750,7 @@ pub fn read_class_object_data(
             class_version: reader.read_bit_long(),
             color: reader.read_bit_long() as u32,
         }),
-        "RENDERENTRY" => ClassObjectData::RenderEntry(RenderEntry {
+        "RENDERENTRY" => ClassObjectData::RenderEntry(Box::new(RenderEntry {
             class_version: reader.read_bit_long(),
             image_filename: reader.read_variable_text(),
             preset_name: reader.read_variable_text(),
@@ -753,7 +777,7 @@ pub fn read_class_object_data(
             light_count: reader.read_bit_long(),
             triangle_count: reader.read_bit_long(),
             display_index: reader.read_bit_long(),
-        }),
+        })),
         "RENDERENVIRONMENT" => ClassObjectData::RenderEnvironment(RenderEnvironment {
             class_version: reader.read_bit_long(),
             fog_enabled: reader.read_bit(),
@@ -896,7 +920,7 @@ pub fn read_class_object_data(
             for _ in 0..count(reader.read_bit_long(), reader).min(10_000) {
                 hours.push(reader.read_bit());
             }
-            ClassObjectData::SunStudy(SunStudy {
+            ClassObjectData::SunStudy(Box::new(SunStudy {
                 class_version,
                 setup_name,
                 description,
@@ -922,7 +946,7 @@ pub fn read_class_object_data(
                 view: Handle::from(reader.read_handle()),
                 visual_style: Handle::from(reader.read_handle()),
                 text_style: Handle::from(reader.read_handle()),
-            })
+            }))
         }
         "DATATABLE" => {
             let flags = reader.read_bit_short();
@@ -956,7 +980,7 @@ pub fn read_class_object_data(
                         DataTableCellType::Double => value.real = reader.read_bit_double(),
                         DataTableCellType::Text => value.text = reader.read_variable_text(),
                         DataTableCellType::Point => value.point = reader.read_3bit_double(),
-                        DataTableCellType::ObjectId => {
+                        kind if kind.is_object_id() => {
                             value.handle = Handle::from(reader.read_handle());
                         }
                         _ => return None,
@@ -1012,7 +1036,7 @@ pub fn read_class_object_data(
                 }
             }
             let option = option & !DataLink::HAS_DATA_MAP;
-            ClassObjectData::DataLink(DataLink {
+            ClassObjectData::DataLink(Box::new(DataLink {
                 data_adapter,
                 description,
                 tooltip,
@@ -1033,7 +1057,7 @@ pub fn read_class_object_data(
                 custom_data,
                 data_map,
                 hard_owner: Handle::from(reader.read_handle()),
-            })
+            }))
         }
         "ACDBPERSSUBENTMANAGER" | "PERSUBENTMGR" => {
             let class_version = reader.read_bit_long();
@@ -1089,7 +1113,7 @@ pub fn read_class_object_data(
                     0
                 },
             };
-            ClassObjectData::DetailViewStyle(DetailViewStyle {
+            ClassObjectData::DetailViewStyle(Box::new(DetailViewStyle {
                 base,
                 class_version: reader.read_bit_short(),
                 flags: reader.read_bit_long(),
@@ -1119,7 +1143,7 @@ pub fn read_class_object_data(
                 border_lineweight: reader.read_bit_long(),
                 border_color: reader.read_cm_color(),
                 model_edge: reader.read_byte(),
-            })
+            }))
         }
         "ACDBSECTIONVIEWSTYLE" | "SECTIONVIEWSTYLE" => {
             let base = ModelDocViewStyle {
@@ -1137,7 +1161,7 @@ pub fn read_class_object_data(
                     0
                 },
             };
-            ClassObjectData::SectionViewStyle(SectionViewStyle {
+            ClassObjectData::SectionViewStyle(Box::new(SectionViewStyle {
                 base,
                 class_version: reader.read_bit_short(),
                 flags: reader.read_bit_long(),
@@ -1182,7 +1206,7 @@ pub fn read_class_object_data(
                     }
                     angles
                 },
-            })
+            }))
         }
         "ACMECOMMANDHISTORY" => ClassObjectData::AcMeCommandHistory(AcMeCommandHistory {
             class_version: reader.read_bit_short(),
@@ -1202,4 +1226,58 @@ pub fn read_class_object_data(
         _ => return None,
     };
     Some(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_class_object_data;
+    use crate::io::dwg::dwg_stream_readers::merged_reader::DwgMergedReader;
+    use crate::io::dwg::dwg_stream_writers::merged_writer::DwgMergedWriter;
+    use crate::io::dwg::dwg_version::DwgVersion;
+    use crate::objects::ClassObjectData;
+    use crate::types::DxfVersion;
+
+    /// Reads a record holding `values` as bit-longs; a sentinel follows, so
+    /// the read must stop exactly at the record's end.
+    fn view_rep_standard_values(dxf: DxfVersion, values: &[i32]) -> [i32; 6] {
+        let mut writer = DwgMergedWriter::new(DwgVersion::AC18, DxfVersion::AC1018);
+        for value in values {
+            writer.write_bit_long(*value);
+        }
+        writer.write_bit_long(0x77);
+        let mut reader = DwgMergedReader::new(writer.merge(), dxf, writer.handle_start_bits());
+        let data =
+            read_class_object_data(&mut reader, "ACDBVIEWREPSTANDARD", DwgVersion::AC24, dxf)
+                .expect("view rep standard");
+        assert_eq!(reader.read_bit_long(), 0x77, "record length");
+        reader.check_error().expect("view rep standard bits");
+        match data {
+            ClassObjectData::ViewRepStandard(value) => value.values,
+            other => panic!("expected a view rep standard, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r2010_view_rep_standard_reads_five_values() {
+        assert_eq!(
+            view_rep_standard_values(DxfVersion::AC1024, &[100, 0, 1, 0, 1]),
+            [100, 0, 1, 0, 1, 0]
+        );
+    }
+
+    #[test]
+    fn r2013_view_rep_standard_reads_six_values() {
+        assert_eq!(
+            view_rep_standard_values(DxfVersion::AC1027, &[100, 0, 1, 0, 1, 1]),
+            [100, 0, 1, 0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn r2018_view_rep_standard_reads_six_values() {
+        assert_eq!(
+            view_rep_standard_values(DxfVersion::AC1032, &[100, 0, 1, 0, 1, 1]),
+            [100, 0, 1, 0, 1, 1]
+        );
+    }
 }

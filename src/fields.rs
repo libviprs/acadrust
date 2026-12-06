@@ -259,6 +259,15 @@ fn eval_acexpr(
     ctx: &dyn FieldContext,
     host: Handle,
 ) -> Option<String> {
+    eval_acexpr_value(doc, field, ctx, host).map(|(shown, _)| shown)
+}
+
+fn eval_acexpr_value(
+    doc: &CadDocument,
+    field: &FieldDef,
+    ctx: &dyn FieldContext,
+    host: Handle,
+) -> Option<(String, Option<f64>)> {
     let code = &field.code;
     let body = code.trim().strip_prefix("\\AcExpr").unwrap_or(code);
     // The formula's own format follows the expression; a nested field's
@@ -282,16 +291,17 @@ fn eval_acexpr(
     };
     let v = match p.parse_all() {
         Ok(v) => v,
-        Err(ExprError::Invalid) => return Some("####".into()),
+        Err(ExprError::Invalid) => return Some(("####".into(), None)),
         Err(ExprError::Unresolved) => return None,
     };
-    Some(match v {
+    let shown = match v {
         _ if !fmt.is_empty() => format_number(doc, v.real(), &fmt),
         // Cell formulas of the host table keep the plain numeric text.
         _ if p.used_cells => num_str(v.real()),
         Num::Int(n) => n.to_string(),
         Num::Real(x) => format!("{:.6}", x),
-    })
+    };
+    Some((shown, Some(v.real())))
 }
 
 /// The child fields of `parent`, in `%<\_FldIdx N>%` order (AutoCAD creates a
@@ -1737,6 +1747,7 @@ fn host_layout<'a>(
         .find(|l| Some(l.block_record) == owner)
         .or_else(|| layouts().find(|l| Some(l.name.as_str()) == ctab.as_deref()))
         .or_else(|| layouts().find(|l| l.name.eq_ignore_ascii_case("Model")))
+        .map(|l| &**l)
 }
 
 pub(crate) fn plot_scale_text(doc: &CadDocument, scale: f64, fmt: &str) -> String {
@@ -2970,6 +2981,18 @@ impl CadDocument {
                 let own_content = laid.as_deref().and_then(|cell| cell.contents.first());
                 let style_sets = |p: P| own.filter(|s| s.sets(p));
                 let content_sets = |p: P| own_content.filter(|c| c.sets(p));
+                // What the cell's own style, else its column's, else its row's
+                // overrides (the column's wins where the two cross). A table
+                // scaled as a whole states each row's text height this way.
+                let column_style = t.columns.get(c).and_then(|column| column.style.as_ref());
+                let styled = |p: P| {
+                    style_sets(p).or_else(|| {
+                        [column_style, row.style.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .find(|s| s.sets(p))
+                    })
+                };
                 if let Some(s) = style_sets(P::BACKGROUND_COLOR).filter(|s| s.fill_enabled) {
                     let (w, h) = span[r][c];
                     let (x0, x1, y0, y1) = (xs[c], xs[c + w], -ys[r], -ys[r + h]);
@@ -2994,25 +3017,40 @@ impl CadDocument {
                     continue;
                 }
                 let (mut height, mut align) = row_style(r);
-                // A cell overriding its style brings its own alignment.
-                if let Some(s) = style_sets(P::ALIGNMENT).filter(|s| (1..=9).contains(&s.alignment))
-                {
+                // A cell, column or row overriding its style brings its own alignment.
+                if let Some(s) = styled(P::ALIGNMENT).filter(|s| (1..=9).contains(&s.alignment)) {
                     align = s.alignment;
                 }
-                if let Some(c) = content_sets(P::TEXT_HEIGHT).filter(|c| c.text_height > 0.0) {
-                    height = c.text_height;
+                if let Some(own_height) = content_sets(P::TEXT_HEIGHT)
+                    .map(|c| c.text_height)
+                    .filter(|h| *h > 0.0)
+                    .or_else(|| {
+                        styled(P::TEXT_HEIGHT)
+                            .map(|s| s.text_height)
+                            .filter(|h| *h > 0.0)
+                    })
+                {
+                    height = own_height;
                 }
                 let (w, h) = span[r][c];
                 let (x0, x1, y0, y1) = (xs[c], xs[c + w], ys[r], ys[r + h]);
-                // The text sits where its alignment puts it inside the margins.
+                // The text sits where its alignment puts it inside the margins:
+                // the cell's, column's or row's own, else the table style's.
+                let side = |p: P, of: fn(&crate::entities::table::CellStyle) -> f64, table: f64| {
+                    styled(p).map(of).filter(|m| *m >= 0.0).unwrap_or(table)
+                };
+                let left = side(P::MARGIN_LEFT, |s| s.margin_left, margin);
+                let right = side(P::MARGIN_RIGHT, |s| s.margin_right, margin);
+                let top = side(P::MARGIN_TOP, |s| s.margin_top, vmargin);
+                let bottom = side(P::MARGIN_BOTTOM, |s| s.margin_bottom, vmargin);
                 let a = (align.clamp(1, 9) - 1) as usize;
-                let x = [x0 + margin, (x0 + x1) / 2.0, x1 - margin][a % 3];
-                let y = [-(y0 + vmargin), -(y0 + y1) / 2.0, -(y1 - vmargin)][a / 3];
+                let x = [x0 + left, (x0 + x1) / 2.0, x1 - right][a % 3];
+                let y = [-(y0 + top), -(y0 + y1) / 2.0, -(y1 - bottom)][a / 3];
                 let mut m = MText::new();
                 by_block(&mut m.common);
                 m.value = text;
                 m.height = height;
-                m.rectangle_width = (x1 - x0) - 2.0 * margin;
+                m.rectangle_width = (x1 - x0) - left - right;
                 m.insertion_point = Vector3::new(x, y, 0.0);
                 m.attachment_point = attachment(align);
                 m.drawing_direction = crate::entities::DrawingDirection::ByStyle;
@@ -3274,6 +3312,14 @@ impl CadDocument {
             }
         }
 
+        // Detach the kept dictionaries so removing the old texts does not take
+        // the cell fields with them; they are reattached to the new texts below.
+        for (xdict, _) in carried.values() {
+            if let Some(ObjectType::Dictionary(d)) = self.objects.get_mut(xdict) {
+                d.owner = Handle::NULL;
+            }
+        }
+
         let owner = match record {
             Some((handle, _, old)) => {
                 for h in &old {
@@ -3522,7 +3568,9 @@ impl CadDocument {
         }
     }
 
-    fn register_fields(&mut self, all: Vec<Field>) {
+    /// Install newly allocated fields in the object store and the runtime
+    /// field index, and register them in the drawing's FIELDLIST.
+    pub fn register_fields(&mut self, all: Vec<Field>) {
         let list = self.field_list_handle();
         if let Some(ObjectType::FieldList(l)) = self.objects.get_mut(&list) {
             l.fields.extend(all.iter().map(|f| f.handle));
@@ -3538,7 +3586,7 @@ impl CadDocument {
                     objects: f.referenced_objects.clone(),
                 },
             );
-            self.objects.insert(f.handle, ObjectType::Field(f));
+            self.objects.insert(f.handle, ObjectType::Field(Box::new(f)));
         }
     }
 
@@ -3703,6 +3751,95 @@ impl CadDocument {
         hosts: Option<&[Handle]>,
     ) -> (Vec<Handle>, usize) {
         self.restamp_fields(ctx, ctx, &|_, f| f.evaluation_option & event != 0, hosts)
+    }
+
+    /// Re-evaluate the FIELD objects referenced directly by a table's cells
+    /// on an explicit UPDATEFIELD, including their child fields.
+    pub fn update_table_cell_fields(
+        &mut self,
+        ctx: &dyn FieldContext,
+        host: Handle,
+    ) -> (bool, usize) {
+        let Some(EntityType::Table(table)) = self.get_entity(host) else {
+            return (false, 0);
+        };
+        let mut pending: Vec<_> = table
+            .rows
+            .iter()
+            .flat_map(|row| &row.cells)
+            .flat_map(|cell| &cell.contents)
+            .filter_map(|item| item.field_handle)
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut values = Vec::new();
+        let mut found = 0;
+        while let Some(handle) = pending.pop() {
+            if !seen.insert(handle) {
+                continue;
+            }
+            let (Some(field), Some(ObjectType::Field(stored))) =
+                (self.fields.get(&handle), self.objects.get(&handle))
+            else {
+                continue;
+            };
+            pending.extend(stored.child_fields.iter().copied());
+            if field.evaluator != "_text" {
+                found += 1;
+            }
+            let fresh = if field.evaluator == "AcExpr" {
+                eval_acexpr_value(self, field, ctx, host)
+            } else {
+                eval_field(self, field, ctx, host).map(|shown| (shown, None))
+            };
+            let Some((shown, number)) = fresh else {
+                continue;
+            };
+            if field.evaluator.starts_with("AcSm") && shown == "####" {
+                continue;
+            }
+            let old = &stored.value;
+            let number = number.or_else(|| {
+                matches!(old.value_type, CellValueType::Long | CellValueType::Double)
+                    .then(|| shown.parse::<f64>().ok())
+                    .flatten()
+            });
+            let value = match number {
+                Some(number) => {
+                    let mut value =
+                        if matches!(old.value_type, CellValueType::Long | CellValueType::Double) {
+                            old.clone()
+                        } else {
+                            CellValue::number(number)
+                        };
+                    if value.value_type == CellValueType::Long
+                        && (number.fract() != 0.0
+                            || number < i32::MIN as f64
+                            || number > i32::MAX as f64)
+                    {
+                        value.value_type = CellValueType::Double;
+                        value.raw_type_code = CellValueType::Double as i32;
+                    }
+                    value.numeric_value = number;
+                    value.text = shown.clone();
+                    value.formatted_value = shown.clone();
+                    value
+                }
+                None => plot_value(field, &shown, ctx.now_julian()),
+            };
+            if value != *old || shown != stored.value_string {
+                values.push((handle, value, shown));
+            }
+        }
+        let changed = !values.is_empty();
+        for (handle, value, shown) in values {
+            if let Some(ObjectType::Field(field)) = self.objects.get_mut(&handle) {
+                field.value_string_length = shown.encode_utf16().count() as i32;
+                field.value_string = shown;
+                field.evaluation_status = 2;
+                field.value = value;
+            }
+        }
+        (changed, found)
     }
 
     pub fn refresh_table_formulas(&mut self, ctx: &dyn FieldContext, table: Handle) -> Vec<Handle> {

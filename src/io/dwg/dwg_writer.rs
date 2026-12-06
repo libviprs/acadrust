@@ -76,6 +76,8 @@ impl DwgWriter {
         prepare_table_keys(&mut prepared);
         prepare_active_viewport_elevation(&mut prepared);
         prepare_roundtrip_records(&mut prepared);
+        solid_history::fold(&mut prepared);
+        prepare_plot_style_name_dictionary(&mut prepared);
         // R2010+ style records own their starting table; older ones keep it
         // in the extension dictionary.
         let in_dictionary = prepared.version < DxfVersion::AC1024;
@@ -127,6 +129,7 @@ impl DwgWriter {
             document
         };
 
+        validate_xdata_sizes(document)?;
         let result = if uses_ac21_format(version) {
             write_ac21(&mut output, document, version)
         } else if uses_paged_format(version) {
@@ -173,6 +176,8 @@ impl DwgWriter {
         prepare_table_keys(&mut prepared);
         prepare_active_viewport_elevation(&mut prepared);
         prepare_roundtrip_records(&mut prepared);
+        solid_history::fold(&mut prepared);
+        prepare_plot_style_name_dictionary(&mut prepared);
         // R2010+ style records own their starting table; older ones keep it
         // in the extension dictionary.
         let in_dictionary = prepared.version < DxfVersion::AC1024;
@@ -187,6 +192,105 @@ impl DwgWriter {
         Self::write_to_writer(&mut buffer, document)?;
         Ok(buffer.into_inner())
     }
+
+    /// Records a DWG save of `document` writes as they are although readers
+    /// built on ODA refuse the file over them (#370).
+    ///
+    /// An empty name is legal in DWG only on a shape-file STYLE. The unnamed
+    /// ordinary STYLE that linetype shape segments draw from is written with
+    /// the shape-file flag (#311) and is not listed. Every other record with
+    /// an empty name is written unchanged under its handle and listed here
+    /// with its table; the writer does not rename it, that is the caller's
+    /// choice. A record without a handle is listed with the null handle, as
+    /// the save assigns one. Empty for R12, whose tables are written by the
+    /// R12 writer.
+    pub fn write_diagnostics(document: &CadDocument) -> Vec<DwgWriteDiagnostic> {
+        if document.version == DxfVersion::AC1009 {
+            return Vec::new();
+        }
+        fn unnamed<'a, T: crate::tables::TableEntry + 'a>(
+            table: &'static str,
+            entries: impl Iterator<Item = &'a T>,
+            records: &mut Vec<(&'static str, Handle)>,
+        ) {
+            records.extend(
+                entries
+                    .filter(|entry| entry.name().is_empty())
+                    .map(|entry| (table, entry.handle())),
+            );
+        }
+        let shape_files = unnamed_shape_styles(document);
+        let mut records = Vec::new();
+        unnamed("BLOCK_RECORD", document.block_records.iter(), &mut records);
+        unnamed("LAYER", document.layers.iter(), &mut records);
+        let styles = document
+            .text_styles
+            .iter()
+            .filter(|style| !style.is_shape_file && !shape_files.contains(&style.handle));
+        unnamed("STYLE", styles, &mut records);
+        unnamed("LTYPE", document.line_types.iter(), &mut records);
+        unnamed("VIEW", document.views.iter(), &mut records);
+        unnamed("UCS", document.ucss.iter(), &mut records);
+        unnamed("VPORT", document.vports.iter(), &mut records);
+        unnamed("APPID", document.app_ids.iter(), &mut records);
+        unnamed("DIMSTYLE", document.dim_styles.iter(), &mut records);
+        records
+            .into_iter()
+            .map(|(table, handle)| DwgWriteDiagnostic {
+                code: "unnamed-table-record".to_string(),
+                table: table.to_string(),
+                handle,
+                message: format!(
+                    "{table} {:#X} has an empty name and is written unchanged; \
+                     readers built on ODA refuse a DWG with an unnamed {table} record",
+                    handle.value()
+                ),
+            })
+            .collect()
+    }
+}
+
+/// A record a DWG save writes as it is although other readers may refuse the
+/// file over it. Listed by [`DwgWriter::write_diagnostics`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DwgWriteDiagnostic {
+    /// Stable identifier of the kind, such as `unnamed-table-record`.
+    pub code: String,
+    /// Symbol table of the record, such as `LAYER` or `APPID`.
+    pub table: String,
+    /// Handle of the record.
+    pub handle: Handle,
+    /// Human-readable description.
+    pub message: String,
+}
+
+/// Handles of the unnamed ordinary STYLE records that linetype shape segments
+/// draw from: the shape file behind complex linetypes, stored without its
+/// flag (#311). An empty name is legal in DWG only on a shape-file STYLE, so
+/// the writer writes these with the flag; the document keeps them as they
+/// are (#370).
+pub(crate) fn unnamed_shape_styles(document: &CadDocument) -> std::collections::HashSet<Handle> {
+    use crate::tables::linetype::LineTypeComplexContent;
+    let unnamed: std::collections::HashSet<Handle> = document
+        .text_styles
+        .iter()
+        .filter(|style| !style.is_shape_file && style.name.is_empty() && !style.handle.is_null())
+        .map(|style| style.handle)
+        .collect();
+    if unnamed.is_empty() {
+        return unnamed;
+    }
+    document
+        .line_types
+        .iter()
+        .flat_map(|linetype| linetype.elements.iter())
+        .filter_map(|element| element.complex.as_ref())
+        .filter(|complex| {
+            matches!(complex.content, LineTypeComplexContent::Shape { .. })
+                && unnamed.contains(&complex.style_handle)
+        })
+        .map(|complex| complex.style_handle)
+        .collect()
 }
 
 pub(crate) fn prepare_active_viewport_elevation(document: &mut std::borrow::Cow<'_, CadDocument>) {
@@ -204,6 +308,50 @@ pub(crate) fn prepare_active_viewport_elevation(document: &mut std::borrow::Cow<
             }
         }
     }
+}
+
+/// A DWG XDATA block is framed by a signed 16-bit size, so one application's
+/// record on one entity holds at most 32,767 bytes. Refuse the save rather
+/// than drop a larger record from the file (#842).
+fn validate_xdata_sizes(document: &CadDocument) -> Result<()> {
+    let wide = document.version >= DxfVersion::AC1021;
+    let code_page = crate::io::dxf::code_page::dwg_code_page_index(&document.header.code_page);
+    let encoding = crate::io::dxf::code_page::encoding_from_dwg_code_page(code_page);
+    let check = |handle: Handle, xdata: &crate::xdata::ExtendedData| -> Result<()> {
+        for record in xdata.records() {
+            let bytes = crate::io::dwg::eed_codec::encode_values_with_encoding(
+                wide,
+                &record.values,
+                encoding,
+                code_page,
+                |_| 0,
+            );
+            if bytes.len() > i16::MAX as usize {
+                return Err(DxfError::Encoding(format!(
+                    "XDATA of {} on {} encodes to {} bytes; a DWG XDATA block holds at most {}",
+                    record.application_name,
+                    handle,
+                    bytes.len(),
+                    i16::MAX
+                )));
+            }
+        }
+        Ok(())
+    };
+    for entity in document.entities() {
+        let common = entity.common();
+        check(common.handle, &common.extended_data)?;
+        if let crate::entities::EntityType::Insert(insert) = entity {
+            for attribute in &insert.attributes {
+                check(attribute.common.handle, &attribute.common.extended_data)?;
+            }
+        }
+    }
+    // Table records, dictionaries and other non-entity objects (#849).
+    for (handle, xdata) in &document.object_xdata {
+        check(*handle, xdata)?;
+    }
+    Ok(())
 }
 
 fn validate_unknown_records(document: &CadDocument) -> Result<()> {
@@ -840,25 +988,84 @@ fn prepare_unique_seqends(document: &mut std::borrow::Cow<'_, CadDocument>) {
             _ => {}
         }
     }
+    let mut claims = |h: Handle| h.is_null() || used.insert(h.value());
     let clashes: Vec<Handle> = doc
         .entities()
-        .filter_map(|e| match e {
-            EntityType::Insert(i) => i
-                .seqend_handle
-                .filter(|h| !h.is_null() && !used.insert(h.value()))
-                .map(|_| i.common.handle),
-            _ => None,
+        .filter(|e| match e {
+            EntityType::Insert(i) => i.seqend_handle.is_some_and(|h| !claims(h)),
+            // A copied heavy 2D polyline keeps its source's VERTEX and SEQEND handles.
+            EntityType::Polyline2D(p) => {
+                let vertices = p.vertices.iter().filter(|v| !claims(v.handle)).count();
+                let seqend = p.seqend_handle.is_some_and(|h| !claims(h));
+                vertices > 0 || seqend
+            }
+            _ => false,
         })
+        .map(|e| e.common().handle)
         .collect();
     if clashes.is_empty() {
         return;
     }
     let output = document.to_mut();
     for handle in clashes {
-        if let Some(EntityType::Insert(i)) = output.get_entity_mut(handle) {
-            i.seqend_handle = None;
+        match output.get_entity_mut(handle) {
+            Some(EntityType::Insert(i)) => i.seqend_handle = None,
+            Some(EntityType::Polyline2D(p)) => {
+                for v in &mut p.vertices {
+                    v.handle = Handle::NULL;
+                }
+                p.seqend_handle = None;
+            }
+            _ => {}
         }
     }
+}
+
+/// ACAD_PLOTSTYLENAME is a dictionary with a default entry
+/// (ACDBDICTIONARYWDFLT) in every drawing AutoCAD and ODA save, and ODA refuses
+/// a DWG that stores it as a plain DICTIONARY ("can't be cast to
+/// AcDbDictionaryWithDefault"). DXF files of other programs carry it as a plain
+/// DICTIONARY: promote it on the output copy, with `Normal` as the default
+/// entry, else the first one. Its reactors and extension dictionary go to the
+/// side channels the writer reads them from for this record.
+fn prepare_plot_style_name_dictionary(document: &mut std::borrow::Cow<'_, CadDocument>) {
+    use crate::objects::{DictionaryWithDefault, ObjectType};
+    // R13/R14 have no plot style dictionary: the writer leaves it out.
+    if document.version < DxfVersion::AC1015 {
+        return;
+    }
+    let Some(handle) = document
+        .named_objects_dictionary()
+        .and_then(|root| root.get("ACAD_PLOTSTYLENAME"))
+    else {
+        return;
+    };
+    let Some(ObjectType::Dictionary(plain)) = document.objects.get(&handle) else {
+        return;
+    };
+    let promoted = DictionaryWithDefault {
+        handle: plain.handle,
+        owner: plain.owner,
+        entries: plain.entries.clone(),
+        default_handle: plain
+            .get("Normal")
+            .or_else(|| plain.entries.first().map(|(_, entry)| *entry))
+            .unwrap_or(Handle::NULL),
+        duplicate_cloning: plain.duplicate_cloning,
+        hard_owner: plain.hard_owner,
+    };
+    let reactors = plain.reactors.clone();
+    let xdictionary = plain.xdictionary_handle;
+    let output = document.to_mut();
+    if !reactors.is_empty() {
+        output.reactors_by_handle.entry(handle).or_insert(reactors);
+    }
+    if let Some(xdictionary) = xdictionary {
+        output.xdic_by_handle.entry(handle).or_insert(xdictionary);
+    }
+    output
+        .objects
+        .insert(handle, ObjectType::DictionaryWithDefault(promoted));
 }
 
 /// Re-key symbol-table entries that were renamed in place.
@@ -889,7 +1096,11 @@ fn prepare_roundtrip_records(document: &mut std::borrow::Cow<'_, CadDocument>) {
     let mut drops: Vec<(Handle, Handle, String, bool)> = Vec::new();
     for (handle, object) in &document.objects {
         let roundtrip_owner = match object {
-            ObjectType::VisualStyle(style) => style.properties.len() >= 58,
+            // Only a record the style's values were restored from stands in
+            // for them; one beside values the style holds itself is kept.
+            ObjectType::VisualStyle(style) => {
+                style.properties.len() >= 58 && style.restored_from_roundtrip
+            }
             ObjectType::TableStyle(style) => !style.modern_overrides.is_empty(),
             _ => false,
         };
@@ -1187,6 +1398,9 @@ fn add_missing_classes(document: &mut CadDocument) {
     }
 }
 
+mod down_level;
+mod solid_history;
+
 /// Bring a document into shape for a version older than the one it came from.
 ///
 /// R14 and older expect a VxTable record per viewport. Style dictionaries are
@@ -1249,13 +1463,18 @@ fn prepare_legacy_document(document: &mut CadDocument) {
         });
     }
 
+    let mut removed = Vec::new();
     for handle in obsolete {
         if let Some(ObjectType::Dictionary(dictionary)) = document.objects.remove(&handle) {
+            removed.push(handle);
             for (_, child) in dictionary.entries {
                 document.objects.remove(&child);
+                removed.push(child);
             }
         }
     }
+    removed.extend(down_level::drop_suns(document));
+    down_level::drop_owned(document, removed);
 
     // A pre-R2010 MLEADERSTYLE names its record version in ACAD_MLEADERVER
     // xdata (1070 = 2), as AutoCAD and ZWCAD write it. ZWCAD 2025 drops an
@@ -1534,10 +1753,9 @@ fn prepare_header(
     {
         let is_default_name = h.current_text_style_name.eq_ignore_ascii_case("Standard");
         let handle_is_valid_custom = !h.current_text_style_handle.is_null()
-            && document
-                .text_styles
-                .iter()
-                .any(|t| t.handle == h.current_text_style_handle && !t.name.eq_ignore_ascii_case("Standard"));
+            && document.text_styles.iter().any(|t| {
+                t.handle == h.current_text_style_handle && !t.name.eq_ignore_ascii_case("Standard")
+            });
         if !is_default_name || !handle_is_valid_custom {
             h.current_text_style_handle = s.handle;
         }
@@ -1549,10 +1767,9 @@ fn prepare_header(
     {
         let is_default_name = h.current_dimstyle_name.eq_ignore_ascii_case("Standard");
         let handle_is_valid_custom = !h.current_dimstyle_handle.is_null()
-            && document
-                .dim_styles
-                .iter()
-                .any(|d| d.handle == h.current_dimstyle_handle && !d.name.eq_ignore_ascii_case("Standard"));
+            && document.dim_styles.iter().any(|d| {
+                d.handle == h.current_dimstyle_handle && !d.name.eq_ignore_ascii_case("Standard")
+            });
         if !is_default_name || !handle_is_valid_custom {
             h.current_dimstyle_handle = s.handle;
         }
@@ -1685,6 +1902,24 @@ fn prepare_header(
         if !ucs_valid(h.ucs_ortho_ref) {
             h.ucs_ortho_ref = Handle::NULL;
         }
+    }
+
+    // ── Current named UCS (UCSNAME) from its name ──
+    // The document keeps the model and paper space UCS by name ($UCSNAME,
+    // $PUCSNAME); a DWG stores the UCS record's handle, null when unnamed.
+    {
+        let named_ucs = |name: &str| -> Handle {
+            if name.is_empty() {
+                return Handle::NULL;
+            }
+            document
+                .ucss
+                .get(name)
+                .map(|u| u.handle)
+                .unwrap_or(Handle::NULL)
+        };
+        h.model_space_ucs_handle = named_ucs(&h.model_space_ucs_name);
+        h.paper_space_ucs_handle = named_ucs(&h.paper_space_ucs_name);
     }
 
     // ── Resolve and validate dim linetype handles against actual linetypes ──
@@ -1998,11 +2233,12 @@ fn write_ac18<W: Write + Seek>(
         section_names::APP_INFO,
         &app_info_data,
         false,
-        SMALL_PAGE,
+        // One page, as AutoCAD writes it (0x180..0x300).
+        app_info_data.len().max(1).next_multiple_of(SMALL_PAGE),
     )?;
 
     // ── Section: FileDepList ──
-    let file_dep_data = build_file_dep_list();
+    let file_dep_data = build_file_dep_list(document)?;
     fhw.add_section(
         output,
         section_names::FILE_DEP_LIST,
@@ -2155,7 +2391,7 @@ fn write_ac21_impl<W: Write + Seek>(
     fhw.add_section(output, section_names::APP_INFO, &app_info_data)?;
 
     // FileDepList
-    let file_dep_data = build_file_dep_list();
+    let file_dep_data = build_file_dep_list(document)?;
     fhw.add_section(output, section_names::FILE_DEP_LIST, &file_dep_data)?;
 
     // RevHistory
@@ -2230,6 +2466,20 @@ fn build_obj_free_space(
     document: &CadDocument,
     handle_count: usize,
 ) -> Vec<u8> {
+    // R2004+: 64-bit fields, 8 + 8 + 8 + 1 + 4 × 16 = 89 bytes.
+    if version >= DxfVersion::AC1018 {
+        let mut data = Vec::with_capacity(89);
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&(handle_count as u64).to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes()); // Julian date
+        data.push(4);
+        for v in [0x32u64, 0x64, 0x200, 0xFFFF_FFFF] {
+            data.extend_from_slice(&v.to_le_bytes());
+            data.extend_from_slice(&0u64.to_le_bytes());
+        }
+        return data;
+    }
+
     let mut data = Vec::with_capacity(64);
 
     // Int32: 0
@@ -2372,16 +2622,13 @@ fn build_summary_info(
     data
 }
 
-/// Build FileDepList section data (AC18+ only).
-///
-/// Empty dependency list (0 features, 0 files).
-fn build_file_dep_list() -> Vec<u8> {
-    let mut data = Vec::with_capacity(8);
-    // Int32: feature count (0)
-    data.extend_from_slice(&0u32.to_le_bytes());
-    // Int32: file count (0)
-    data.extend_from_slice(&0u32.to_le_bytes());
-    data
+/// Build typed FileDepList section data (AC18+ only).
+fn build_file_dep_list(document: &CadDocument) -> Result<Vec<u8>> {
+    super::file_dependencies::write(
+        &document.file_dependencies,
+        document.version,
+        summary_encoding(document),
+    )
 }
 
 /// Build RevHistory section data (AC18+ only).
@@ -2911,10 +3158,10 @@ mod tests {
         history.handle = doc.allocate_handle();
         let handle = history.handle;
         history.data = DynamicBlockData::SolidHistoryNode(SolidHistoryOperation::Extrusion(
-            SolidHistorySweep {
+            Box::new(SolidHistorySweep {
                 direction: Vector3::UNIT_Z,
                 ..Default::default()
-            },
+            }),
         ));
         doc.objects
             .insert(handle, ObjectType::DynamicBlock(history));
@@ -3353,11 +3600,17 @@ mod tests {
         // Check handle count at offset 4
         let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
         assert_eq!(count, 42);
+
+        let data = build_obj_free_space(DxfVersion::AC1032, &doc, 0xA5);
+        assert_eq!(data.len(), 89);
+        assert_eq!(&data[8..16], &0xA5u64.to_le_bytes());
+        assert_eq!(data[24], 4);
+        assert_eq!(&data[73..81], &0xFFFF_FFFFu64.to_le_bytes());
     }
 
     #[test]
     fn test_build_file_dep_list() {
-        let d = build_file_dep_list();
+        let d = build_file_dep_list(&CadDocument::new()).unwrap();
         assert_eq!(d.len(), 8);
     }
 
@@ -3534,7 +3787,7 @@ mod tests {
         let mut expected = doc.classes.clone();
         expected.retain_legacy_dwg_classes();
         assert_eq!(decoded.classes.len(), expected.len());
-        assert_eq!(decoded.objects.len(), 13);
+        assert_eq!(decoded.objects.len(), 14); // includes AcDbVariableDictionary (#408)
     }
 
     #[test]
@@ -3994,7 +4247,7 @@ mod tests {
                 owner,
                 dxf_name: "ASSOC2DCONSTRAINTGROUP".to_string(),
                 cpp_class_name: "AcDbAssoc2dConstraintGroup".to_string(),
-                data: AssociativeData::ConstraintGroup(Assoc2dConstraintGroup {
+                data: AssociativeData::ConstraintGroup(Box::new(Assoc2dConstraintGroup {
                     action: AssocAction {
                         class_version: 2,
                         ..Default::default()
@@ -4019,7 +4272,7 @@ mod tests {
                         },
                     ],
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             }),
         );
@@ -4100,5 +4353,79 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// A 2010+ document with one visual style whose property bag is
+    /// `properties` and whose extension dictionary holds an RTVS round-trip
+    /// record under `ACAD_XREC_ROUNDTRIP`. Returns the document, the style
+    /// and the record.
+    fn visual_style_with_roundtrip_record(
+        properties: Vec<crate::objects::VisualStyleProperty>,
+    ) -> (CadDocument, Handle, Handle) {
+        use crate::objects::{ObjectType, VisualStyle, XRecordEntry, XRecordValue};
+        let mut doc = CadDocument::new();
+        doc.version = DxfVersion::AC1032;
+        let mut style = VisualStyle::new();
+        style.handle = doc.allocate_handle();
+        style.owner = doc.header.named_objects_dict_handle;
+        style.properties = properties;
+        let handle = style.handle;
+        doc.objects.insert(handle, ObjectType::VisualStyle(style));
+        let record = doc.ensure_xrecord(handle, "ACAD_XREC_ROUNDTRIP");
+        let dictionary = doc.extension_dictionary_handle(handle);
+        assert!(dictionary.is_some());
+        if let Some(ObjectType::VisualStyle(style)) = doc.objects.get_mut(&handle) {
+            style.xdictionary_handle = dictionary;
+        }
+        match doc.objects.get_mut(&record) {
+            Some(ObjectType::XRecord(xrecord)) => {
+                xrecord.entries = vec![
+                    XRecordEntry::new(102, XRecordValue::String("RTVSPropertyOp0".to_string())),
+                    XRecordEntry::new(70, XRecordValue::Int16(1)),
+                ];
+            }
+            other => panic!("no round-trip record: {other:?}"),
+        }
+        (doc, handle, record)
+    }
+
+    #[test]
+    fn visual_style_roundtrip_record_of_a_style_with_its_own_values_is_kept() {
+        // A style that holds its 2010+ property bag itself (as one read from a
+        // 2010+ file does) next to a round-trip record the file holds: the
+        // record is the file's own data, not a stand-in for the bag.
+        let style = crate::objects::VisualStyle::new();
+        let mut properties = style.core_properties();
+        properties.extend(style.extended_properties());
+        assert!(properties.len() >= 58);
+        let (doc, _, record) = visual_style_with_roundtrip_record(properties);
+        let mut prepared = std::borrow::Cow::Borrowed(&doc);
+        prepare_roundtrip_records(&mut prepared);
+        assert!(
+            prepared.objects.contains_key(&record),
+            "the round-trip record was dropped"
+        );
+    }
+
+    #[test]
+    fn visual_style_roundtrip_record_the_values_were_restored_from_is_folded() {
+        // A pre-2010 style (24 properties) whose 2010+ values come from its
+        // round-trip record: a 2010+ write holds them in the style itself, so
+        // the record is folded away.
+        use crate::objects::ObjectType;
+        let style = crate::objects::VisualStyle::new();
+        let properties: Vec<_> = style.core_properties().into_iter().take(24).collect();
+        let (mut doc, handle, record) = visual_style_with_roundtrip_record(properties);
+        crate::objects::restore_visual_style_roundtrip(&mut doc);
+        match doc.objects.get(&handle) {
+            Some(ObjectType::VisualStyle(style)) => assert!(style.properties.len() >= 58),
+            other => panic!("no visual style: {other:?}"),
+        }
+        let mut prepared = std::borrow::Cow::Borrowed(&doc);
+        prepare_roundtrip_records(&mut prepared);
+        assert!(
+            !prepared.objects.contains_key(&record),
+            "the round-trip record was kept"
+        );
     }
 }

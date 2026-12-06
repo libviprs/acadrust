@@ -95,12 +95,12 @@ pub struct PlotStyleTable {
     /// back the way it was: the same lines in the same order, with only the
     /// values that were edited replaced. `None` for a table built in memory,
     /// which is written in numeric order.
-    source: Option<Box<CtbSource>>,
+    source: Option<Box<TableSource>>,
 }
 
 /// The file a table was read from.
 #[derive(Debug, Clone)]
-struct CtbSource {
+struct TableSource {
     /// The file's bytes, returned as they are when nothing was edited.
     bytes: Vec<u8>,
     /// The stored text as read (trailing NULs dropped).
@@ -133,8 +133,10 @@ impl PlotStyleTable {
         let (text, warnings) = decompress_ctb(raw)?;
         let mut table = parse_plot_style_text(&text, name, is_stb)?;
         table.load_warnings = warnings;
+        // The older begin_plot_style layout is written in the current one,
+        // so only the current layout is replayed.
         if !text.lines().any(|line| line.trim() == "begin_plot_style") {
-            table.source = Some(Box::new(CtbSource {
+            table.source = Some(Box::new(TableSource {
                 bytes: raw.to_vec(),
                 baseline: table.clone(),
                 text,
@@ -145,14 +147,24 @@ impl PlotStyleTable {
 
     /// Encode this table as CTB/STB file bytes. A table read from a file and
     /// not edited comes back as the bytes it was read from; an edited one is
-    /// recompressed at level 9 with the header's checksum and lengths
-    /// computed from the new stream.
+    /// recompressed with the header's checksum and lengths computed from the
+    /// new stream, and keeps the header tag it was read with.
     pub fn to_bytes(&self) -> crate::error::Result<Vec<u8>> {
         let text = self.to_text();
-        match &self.source {
-            Some(source) if text == source.text => Ok(source.bytes.clone()),
-            _ => compress_ctb(text.as_bytes()),
+        let source = self.source.as_deref();
+        if let Some(source) = source.filter(|source| source.text == text) {
+            return Ok(source.bytes.clone());
         }
+        let mut bytes = compress_ctb(text.as_bytes())?;
+        match source {
+            Some(source) if source.bytes.starts_with(b"PIAFILEVERSION_2.0,") => {
+                bytes[19..22].copy_from_slice(&source.bytes[19..22]);
+            }
+            // A named table is tagged STBVER1 in the same header.
+            _ if self.is_stb => bytes[19..22].copy_from_slice(b"STB"),
+            _ => {}
+        }
+        Ok(bytes)
     }
 
     /// Resolve the effective print RGB color for the given ACI index.
@@ -216,7 +228,10 @@ impl PlotStyleTable {
         let mut s = String::new();
         let description = self.description.replace(['\r', '\n'], " ");
         s.push_str(&format!("description=\"{description}\n"));
-        s.push_str("aci_table_available=TRUE\n");
+        s.push_str(&format!(
+            "aci_table_available={}\n",
+            if self.is_stb { "FALSE" } else { "TRUE" }
+        ));
         // The factor scales every lineweight when applied, so write it in full.
         s.push_str(&format!("scale_factor={}\n", full_real(self.scale_factor)));
         s.push_str(&format!(
@@ -227,18 +242,39 @@ impl PlotStyleTable {
             "custom_lineweight_display_units={}\n",
             self.custom_lineweight_display_units
         ));
-        s.push_str("aci_table{\n");
-        for index in 0..255 {
-            s.push_str(&format!(" {index}=\"Color_{}\n", index + 1));
-        }
-        s.push_str("}\nplot_style{\n");
-        for (index, entry) in self.aci_entries.iter().enumerate().skip(1).take(255) {
-            let style_index = index - 1;
-            let style_name = if entry.name.is_empty() {
-                format!("Color_{index}")
-            } else {
-                entry.name.replace(['\r', '\n'], " ")
-            };
+        // A named table lists its styles, Normal first; a colour table its
+        // 255 colour styles behind the ACI name table.
+        let styles: Vec<(String, &PlotStyleEntry)> = if self.is_stb {
+            let mut named: Vec<_> = self.named_entries.iter().collect();
+            named.sort_by_key(|(name, _)| (name.as_str() != "Normal", name.as_str()));
+            named
+                .into_iter()
+                .map(|(name, entry)| (name.clone(), entry))
+                .collect()
+        } else {
+            s.push_str("aci_table{\n");
+            for index in 0..255 {
+                s.push_str(&format!(" {index}=\"Color_{}\n", index + 1));
+            }
+            s.push_str("}\n");
+            self.aci_entries
+                .iter()
+                .enumerate()
+                .skip(1)
+                .take(255)
+                .map(|(index, entry)| {
+                    let name = if entry.name.is_empty() {
+                        format!("Color_{index}")
+                    } else {
+                        entry.name.clone()
+                    };
+                    (name, entry)
+                })
+                .collect()
+        };
+        s.push_str("plot_style{\n");
+        for (style_index, (style_name, entry)) in styles.into_iter().enumerate() {
+            let style_name = style_name.replace(['\r', '\n'], " ");
             let localized_name = if entry.localized_name.is_empty() {
                 style_name.clone()
             } else {
@@ -284,20 +320,29 @@ impl PlotStyleTable {
         s.push_str("}\n");
         s
     }
-}
 
-impl PlotStyleTable {
     /// The source text with only the edited values replaced: every line the
     /// model does not name, the order of the entries and the line endings are
     /// the file's own. A value is edited when it differs from what the file
     /// parsed to, so putting a value back restores the original line.
-    fn replay_source(&self, source: &CtbSource) -> String {
+    fn replay_source(&self, source: &TableSource) -> String {
         #[derive(Clone, Copy, PartialEq)]
         enum Part {
             Root,
             Styles,
             Weights,
             Other,
+        }
+        fn pick<'a>(
+            table: &'a PlotStyleTable,
+            index: usize,
+            name: &str,
+        ) -> Option<&'a PlotStyleEntry> {
+            if table.is_stb {
+                table.named_entries.get(name)
+            } else {
+                table.aci_entries.get(index + 1)
+            }
         }
         let base = &source.baseline;
         let mut out = String::with_capacity(source.text.len());
@@ -328,17 +373,6 @@ impl PlotStyleTable {
                         if key == "name" {
                             *name = value.to_string();
                         }
-                        fn pick<'a>(
-                            t: &'a PlotStyleTable,
-                            index: usize,
-                            name: &str,
-                        ) -> Option<&'a PlotStyleEntry> {
-                            if t.is_stb {
-                                t.named_entries.get(name)
-                            } else {
-                                t.aci_entries.get(index + 1)
-                            }
-                        }
                         match (pick(self, *index, name), pick(base, *index, name)) {
                             (Some(now), Some(then)) => entry_value(key, now, then),
                             _ => None,
@@ -354,12 +388,8 @@ impl PlotStyleTable {
             }
             match replacement {
                 Some(new) => {
-                    let (key, _) = raw.split_once('=').expect("a replaced line has a key");
-                    let quote = if raw.split_once('=').is_some_and(|(_, v)| v.starts_with('"')) {
-                        "\""
-                    } else {
-                        ""
-                    };
+                    let (key, value) = raw.split_once('=').expect("a replaced line has a key");
+                    let quote = if value.starts_with('"') { "\"" } else { "" };
                     let ending = &raw[raw.trim_end_matches(['\r', '\n']).len()..];
                     out.push_str(&format!("{key}={quote}{new}{ending}"));
                 }
@@ -369,6 +399,7 @@ impl PlotStyleTable {
         out
     }
 
+    /// The new text of a top-level `key=value` line, when that value was edited.
     fn root_value(&self, base: &PlotStyleTable, key: &str) -> Option<String> {
         match key {
             "description" if self.description != base.description => {
@@ -416,7 +447,8 @@ fn entry_value(key: &str, now: &PlotStyleEntry, then: &PlotStyleEntry) -> Option
         "join_style" => changed(&now.join_style, &then.join_style),
         "adaptive_linetype" => (now.adaptive_linetype != then.adaptive_linetype)
             .then(|| bool_text(now.adaptive_linetype)),
-        // object colour is stored as a packed value the file chose
+        // Object colour is stored as one of several packed values; the file's
+        // own stays unless the colour was edited.
         "color" | "mode_color" => (now.color != then.color)
             .then(|| now.color.map_or(-1_006_632_961, packed_rgb).to_string()),
         _ => None,
@@ -436,12 +468,18 @@ fn entry_value(key: &str, now: &PlotStyleEntry, then: &PlotStyleEntry) -> Option
 /// code page those applications write descriptions in.
 fn decompress_ctb(data: &[u8]) -> crate::error::Result<(String, Vec<String>)> {
     const PREFIX: &[u8] = b"PIAFILEVERSION_2.0,CTBVER1,compress\r\npmzlibcodec";
+    // Named tables (.stb) share the header layout, tagged STBVER1.
+    const STB_PREFIX: &[u8] = b"PIAFILEVERSION_2.0,STBVER1,compress\r\npmzlibcodec";
+    const TTB_PREFIX: &[u8] = b"PIAFILEVERSION_2.0,TTBVER1,compress\r\npmzlibcodec";
     // A real table is about 90 KB (255 entries), so a header that announces
     // more than this is refused before anything is inflated.
     const MAX_ANNOUNCED_TEXT_BYTES: usize = 4 * 1024 * 1024;
     let mut warnings = Vec::new();
     let mut decoded;
-    if data.starts_with(PREFIX) {
+    if [PREFIX, STB_PREFIX, TTB_PREFIX]
+        .into_iter()
+        .any(|prefix| data.starts_with(prefix))
+    {
         if data.len() < 60 {
             return Err("CTB header is truncated".into());
         }
@@ -603,7 +641,7 @@ fn compress_ctb(text: &[u8]) -> crate::error::Result<Vec<u8>> {
     const PREFIX: &[u8] = b"PIAFILEVERSION_2.0,CTBVER1,compress\r\npmzlibcodec";
     let mut body = text.to_vec();
     body.push(0);
-    let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&body).map_err(|e| e.to_string())?;
     let compressed = enc.finish().map_err(|e| e.to_string())?;
     let mut out = PREFIX.to_vec();
@@ -933,6 +971,54 @@ mod round_trip_tests {
 }
 
 #[cfg(test)]
+mod named_table_header_tests {
+    use super::{compress_ctb, PlotStyleTable};
+
+    const STB_TEXT: &str = "description=\"\naci_table_available=FALSE\nscale_factor=1\n\
+apply_factor=FALSE\ncustom_lineweight_display_units=0\nplot_style{\n 0{\n  name=\"Normal\n\
+  localized_name=\"Normal\n  color=-1\n  mode_color=-1\n  color_policy=1\n  lineweight=0\n }\n\
+ 1{\n  name=\"Black\n  localized_name=\"Black\n  color=-1023410176\n  mode_color=-1023410176\n\
+  color_policy=5\n  lineweight=8\n }\n}\n";
+
+    /// A named plot style table as CAD applications write it: the same
+    /// 60-byte header as a CTB, tagged `STBVER1` instead of `CTBVER1`.
+    fn stb_file() -> Vec<u8> {
+        let mut bytes = compress_ctb(STB_TEXT.as_bytes()).expect("compress");
+        assert_eq!(&bytes[19..26], b"CTBVER1");
+        bytes[19..22].copy_from_slice(b"STB");
+        bytes
+    }
+
+    #[test]
+    fn a_named_table_with_the_stbver1_header_loads() {
+        let table = PlotStyleTable::from_bytes("named.stb", &stb_file()).expect("loads");
+        assert!(table.is_stb);
+        let black = table.named_entries.get("Black").expect("Black style");
+        assert_eq!(black.color, Some([0, 0, 0]));
+        assert_eq!(black.lineweight, 8);
+        assert!(table.named_entries.contains_key("Normal"));
+        assert!(table.load_warnings.is_empty(), "{:?}", table.load_warnings);
+        // Written back, it keeps its STBVER1 tag.
+        let written = table.to_bytes().expect("write");
+        assert_eq!(&written[19..26], b"STBVER1");
+        let again = PlotStyleTable::from_bytes("named.stb", &written).expect("reloads");
+        assert!(again.named_entries.contains_key("Black"));
+    }
+
+    #[test]
+    fn a_named_table_with_the_ttbver1_header_loads() {
+        let mut bytes = stb_file();
+        bytes[19..22].copy_from_slice(b"TTB");
+        let table = PlotStyleTable::from_bytes("named.stb", &bytes).expect("loads TTBVER1");
+        assert!(table.is_stb);
+        let black = table.named_entries.get("Black").expect("Black style");
+        assert_eq!(black.color, Some([0, 0, 0]));
+        assert_eq!(black.lineweight, 8);
+        assert!(table.load_warnings.is_empty(), "{:?}", table.load_warnings);
+    }
+}
+
+#[cfg(test)]
 mod lenient_loading_tests {
     use super::{compress_ctb, decode_plot_style_text, PlotStyleTable};
 
@@ -1030,7 +1116,8 @@ mod inflate_limit_tests {
     /// to be allowed one byte past the limit.
     #[test]
     fn an_inflate_of_exactly_the_cap_is_accepted() {
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         encoder
             .write_all(&vec![b' '; MAX_INFLATED_BYTES as usize])
             .expect("compress");
@@ -1045,7 +1132,8 @@ mod inflate_limit_tests {
     /// oversized bombs produce.
     #[test]
     fn an_inflate_one_byte_over_the_cap_is_refused() {
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         encoder
             .write_all(&vec![b' '; (MAX_INFLATED_BYTES + 1) as usize])
             .expect("compress");
@@ -1069,7 +1157,8 @@ mod inflate_limit_tests {
     /// must stop at the cap instead.
     #[test]
     fn a_zlib_bomb_is_refused_at_the_inflate_limit() {
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&bomb_plaintext()).expect("compress");
         let payload = encoder.finish().expect("finish");
         assert_eq!(payload[0], 0x78, "zlib header for the inflate_lenient path");
@@ -1083,7 +1172,7 @@ mod inflate_limit_tests {
     #[test]
     fn a_legacy_deflate_bomb_is_refused_at_the_inflate_limit() {
         let mut encoder =
-            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&bomb_plaintext()).expect("compress");
         let payload = encoder.finish().expect("finish");
         assert_ne!(

@@ -115,6 +115,7 @@ mod dim_header;
 mod handle_reservation;
 pub(crate) mod handle_usage;
 pub use handle_reservation::{HandleReservation, HandleReservationError, HandleReservationIter};
+mod app_id_usage;
 mod legacy_header;
 mod semantic_inventory;
 pub(crate) use dim_header::{
@@ -203,6 +204,12 @@ pub struct HeaderVariables {
     /// Independent current view/drafting state from an R12 header.
     #[cfg_attr(feature = "serde", serde(default))]
     pub legacy: Option<LegacyHeaderState>,
+    /// The `$DIM…` header variables a DXF file carried. `None` when the header
+    /// was read from a DWG or made new: every dimension variable is then the
+    /// drawing's own. A dimension variable a DXF left out keeps its default
+    /// here, and stands for the current dimension style's value.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub dxf_dim_variables: Option<std::collections::BTreeSet<String>>,
     // ==================== Version-specific Flags ====================
     /// REQUIREDVERSIONS (R2013+) - Bit coded required versions
     pub required_versions: i64,
@@ -687,6 +694,12 @@ pub struct HeaderVariables {
     pub paper_ucs_ortho_view: i16,
     /// PUCSBASE - name of the UCS the paper space orthographic origins are relative to
     pub paper_ucs_base: String,
+    /// UCSNAME (MSPACE) - handle of the UCS record `model_space_ucs_name` names.
+    /// A DWG stores this handle; the DWG writer sets it from the name.
+    pub model_space_ucs_handle: Handle,
+    /// UCSNAME (PSPACE) - handle of the UCS record `paper_space_ucs_name` names.
+    /// A DWG stores this handle; the DWG writer sets it from the name.
+    pub paper_space_ucs_handle: Handle,
 
     // ==================== Handles/References ====================
     /// HANDSEED - Next available handle
@@ -861,6 +874,7 @@ impl Default for HeaderVariables {
     fn default() -> Self {
         Self {
             legacy: None,
+            dxf_dim_variables: None,
             // Version-specific flags
             required_versions: 0,
             acad_maintenance_version: 0,
@@ -953,9 +967,9 @@ impl Default for HeaderVariables {
             dim_text_fill: 0,
             dim_text_fill_color: Color::ByBlock,
             dim_text_direction: false,
-            dim_alt_mzf: 0.0,
+            dim_alt_mzf: 100.0,
             dim_alt_mzs: String::new(),
-            dim_mzf: 0.0,
+            dim_mzf: 100.0,
             dim_mzs: String::new(),
             cast_shadow: 0,
             ucs_ortho_origins: [Vector3::ZERO; 6],
@@ -1117,6 +1131,8 @@ impl Default for HeaderVariables {
             paper_ucs_ortho_ref: Handle::NULL,
             paper_ucs_ortho_view: 0,
             paper_ucs_base: String::new(),
+            model_space_ucs_handle: Handle::NULL,
+            paper_space_ucs_handle: Handle::NULL,
 
             // Handles
             handle_seed: 1,
@@ -1271,6 +1287,22 @@ pub struct SummaryInfo {
     pub custom_properties: Vec<(String, String)>,
 }
 
+/// One physical DWG FileDepList record. Stored and found paths are independent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FileDependency {
+    pub feature: String,
+    pub file_name: String,
+    pub found_path: String,
+    pub fingerprint_guid: Option<String>,
+    pub version_guid: Option<String>,
+    /// Seconds since 1980-01-01.
+    pub timestamp: u32,
+    pub file_size: u32,
+    pub affects_graphics: bool,
+    pub reference_count: u32,
+}
+
 /// A CAD document containing all drawing data
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1287,6 +1319,10 @@ pub struct CadDocument {
 
     /// Header variables containing drawing settings
     pub header: HeaderVariables,
+
+    /// Typed external file identities, independent of the drawing header GUID.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub file_dependencies: Vec<FileDependency>,
 
     /// Layer table
     pub layers: Table<Layer>,
@@ -1429,14 +1465,6 @@ pub struct CadDocument {
     /// file's preview section; the DWG writer embeds it when `Some` and emits an
     /// empty preview when `None`. Not part of DXF.
     pub preview: Option<Preview>,
-
-    /// Modeler-entity handles (3DSOLID/REGION/BODY/SURFACE) whose geometry is
-    /// stored as SAB blobs in the `AcDb:AcDsPrototype_1b` data-store section,
-    /// in object-stream (file-offset) order. Populated by the DWG reader so the
-    /// blob→entity attach step pairs each SAB blob with the correct entity
-    /// regardless of the document's handle-sorted entity order. Transient DWG
-    /// read artifact; empty for new/DXF documents.
-    pub(crate) acis_sab_handles: Vec<Handle>,
 
     /// Original decompressed `AcDb:AcDsPrototype_1b` section. Same-version
     /// saves can reuse it when every attached SAB body is still unchanged.
@@ -1619,6 +1647,7 @@ impl CadDocument {
             version: DxfVersion::AC1032, // DXF 2018
             maintenance_version: 0,
             header: HeaderVariables::default(),
+            file_dependencies: Vec::new(),
             layers: Table::new(),
             line_types: Table::new(),
             text_styles: Table::new(),
@@ -1650,7 +1679,6 @@ impl CadDocument {
             block_entity_handles: SeededMap::default(),
             dwg_source_version: None,
             preview: None,
-            acis_sab_handles: Vec::new(),
             raw_acds_data: None,
             r12_header_raw: None,
             r12_table_usage: HashMap::new(),
@@ -2002,6 +2030,8 @@ impl CadDocument {
         root_dict.add_entry("ACAD_TABLESTYLE", tablestyle_dict_handle);
         self.objects
             .insert(root_dict_handle, ObjectType::Dictionary(root_dict));
+        // AUDIT expects every drawing to carry the variable dictionary, even empty (#408).
+        self.ensure_subdictionary(crate::drawing_variables::VARIABLES);
 
         // -- ACAD_GROUP dictionary (empty) --
         let mut group_dict = crate::objects::Dictionary::new();
@@ -2046,7 +2076,7 @@ impl CadDocument {
         mleaderstyle_std.text_style_handle = Some(self.header.current_text_style_handle);
         self.objects.insert(
             mleaderstyle_std_handle,
-            ObjectType::MultiLeaderStyle(mleaderstyle_std),
+            ObjectType::MultiLeaderStyle(Box::new(mleaderstyle_std)),
         );
 
         // -- ACAD_TABLESTYLE dictionary (contains "Standard") --
@@ -2066,7 +2096,7 @@ impl CadDocument {
         tablestyle_std.set_all_text_styles("Standard", Some(self.header.current_text_style_handle));
         self.objects.insert(
             tablestyle_std_handle,
-            ObjectType::TableStyle(tablestyle_std),
+            ObjectType::TableStyle(Box::new(tablestyle_std)),
         );
 
         // -- ACAD_LAYOUT dictionary (Model + Layout1) --
@@ -2082,21 +2112,23 @@ impl CadDocument {
         let mut model_layout = crate::objects::Layout::new("Model");
         model_layout.handle = model_layout_handle;
         model_layout.owner = self.header.acad_layout_dict_handle;
+        model_layout.reactors.push(self.header.acad_layout_dict_handle);
         model_layout.tab_order = 0;
         model_layout.flags = 1; // model space
         model_layout.block_record = self.header.model_space_block_handle;
         self.objects
-            .insert(model_layout_handle, ObjectType::Layout(model_layout));
+            .insert(model_layout_handle, ObjectType::Layout(Box::new(model_layout)));
 
         // -- Layout: Layout1 (paper space) --
         let mut paper_layout = crate::objects::Layout::new("Layout1");
         paper_layout.handle = paper_layout_handle;
         paper_layout.owner = self.header.acad_layout_dict_handle;
+        paper_layout.reactors.push(self.header.acad_layout_dict_handle);
         paper_layout.tab_order = 1;
         paper_layout.block_record = self.header.paper_space_block_handle;
 
         self.objects
-            .insert(paper_layout_handle, ObjectType::Layout(paper_layout));
+            .insert(paper_layout_handle, ObjectType::Layout(Box::new(paper_layout)));
 
         // -- ACAD_PLOTSETTINGS dictionary (empty) --
         let mut plotsettings_dict = crate::objects::Dictionary::new();
@@ -2311,6 +2343,52 @@ impl CadDocument {
             unknown1: 0,
             unknown2: 0,
         });
+    }
+
+    /// Wipeout frame mode of the drawing (WIPEOUTFRAME): group 70 of the
+    /// `AcDbWipeoutVariables` object under `ACAD_WIPEOUT_VARS` in the named
+    /// object dictionary. 0 = hidden, 1 = displayed and plotted, 2 = displayed
+    /// but not plotted. Without the object AutoCAD uses 1.
+    pub fn wipeout_frame(&self) -> i16 {
+        self.wipeout_variables_handle()
+            .and_then(|handle| match self.objects.get(&handle) {
+                Some(ObjectType::WipeoutVariables(variables)) => Some(variables.display_frame),
+                _ => None,
+            })
+            .unwrap_or(1)
+    }
+
+    /// Sets the wipeout frame mode of the drawing (see [`Self::wipeout_frame`]),
+    /// creating the `ACAD_WIPEOUT_VARS` object when the drawing has none.
+    pub fn set_wipeout_frame(&mut self, mode: i16) {
+        if let Some(handle) = self.wipeout_variables_handle() {
+            if let Some(ObjectType::WipeoutVariables(variables)) = self.objects.get_mut(&handle) {
+                variables.display_frame = mode;
+                return;
+            }
+        }
+        let root = self.header.named_objects_dict_handle;
+        if !matches!(self.objects.get(&root), Some(ObjectType::Dictionary(_))) {
+            return;
+        }
+        let handle = self.allocate_handle();
+        let mut variables = crate::objects::WipeoutVariables::new();
+        variables.handle = handle;
+        variables.owner = root;
+        variables.display_frame = mode;
+        self.objects
+            .insert(handle, ObjectType::WipeoutVariables(variables));
+        if let Some(ObjectType::Dictionary(dictionary)) = self.objects.get_mut(&root) {
+            dictionary.add_entry("ACAD_WIPEOUT_VARS", handle);
+        }
+    }
+
+    /// Handle stored under `ACAD_WIPEOUT_VARS` in the named object dictionary.
+    fn wipeout_variables_handle(&self) -> Option<Handle> {
+        match self.objects.get(&self.header.named_objects_dict_handle) {
+            Some(ObjectType::Dictionary(dictionary)) => dictionary.get("ACAD_WIPEOUT_VARS"),
+            _ => None,
+        }
     }
 
     /// Allocate a new unique handle
@@ -2996,14 +3074,14 @@ impl CadDocument {
 
         let boolean_id = highest + 1;
         let base = SolidHistoryNodeBase::new(boolean_id);
-        let step = SolidHistoryOperation::Boolean(SolidHistoryBoolean {
+        let step = SolidHistoryOperation::Boolean(Box::new(SolidHistoryBoolean {
             base,
             operation_major: 1,
             operation,
             first_operand: target_active_id,
             second_operand: tool_active_id?,
             ..SolidHistoryBoolean::default()
-        });
+        }));
         let (dxf_name, cpp_class_name) = step.class_names()?;
         if !self.classes.contains(dxf_name) {
             self.classes
@@ -3518,6 +3596,16 @@ impl CadDocument {
         Ok(handle)
     }
 
+    /// Reserve room for at least `additional` more entities, so a run of
+    /// [`add_entity`](Self::add_entity) calls does not grow the entity storage
+    /// and the handle index step by step.
+    ///
+    /// Only capacity changes: the document, and what `add_entity` does with
+    /// each entity afterwards, are the same as without the call.
+    pub fn reserve_entities(&mut self, additional: usize) {
+        self.reserve_loaded_entities(additional);
+    }
+
     /// Reserve and append entities decoded by the DWG loader without routing
     /// each one through a linear block-record scan. The loader rebuilds block
     /// membership once after all owner handles are available.
@@ -3921,15 +4009,25 @@ impl CadDocument {
 
         // Determine the next *Paper_Space block name.
         // ACAD uses: *Paper_Space, *Paper_Space0, *Paper_Space1, …
-        let ps_count = self
-            .block_records
-            .iter()
-            .filter(|br| br.is_paper_space())
-            .count();
-        let block_name = if ps_count == 0 {
+        // A new layout goes after every existing tab. Counting the layouts
+        // would repeat a tab order once one before the last was deleted.
+        let tab_order = self
+            .objects
+            .values()
+            .filter_map(|obj| match obj {
+                ObjectType::Layout(l) => Some(l.tab_order),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let block_name = if self.block_records.get("*Paper_Space").is_none() {
             "*Paper_Space".to_string()
         } else {
-            format!("*Paper_Space{}", ps_count - 1)
+            (0..)
+                .map(|n| format!("*Paper_Space{n}"))
+                .find(|n| self.block_records.get(n).is_none())
+                .unwrap()
         };
 
         // Create the block record
@@ -3944,7 +4042,8 @@ impl CadDocument {
         let mut layout = crate::objects::Layout::new(name);
         layout.handle = layout_handle;
         layout.owner = self.header.acad_layout_dict_handle;
-        layout.tab_order = ps_count as i16 + 1;
+        layout.reactors.push(self.header.acad_layout_dict_handle);
+        layout.tab_order = tab_order;
         layout.block_record = br_handle;
 
         // Link block record → layout
@@ -3980,7 +4079,7 @@ impl CadDocument {
 
         // Store the Layout object
         self.objects
-            .insert(layout_handle, ObjectType::Layout(layout));
+            .insert(layout_handle, ObjectType::Layout(Box::new(layout)));
 
         Ok(layout_handle)
     }
@@ -4115,6 +4214,7 @@ impl CadDocument {
         let mut layout = crate::objects::Layout::new("Model");
         layout.handle = handle;
         layout.owner = dict_handle;
+        layout.reactors.push(dict_handle);
         layout.tab_order = 0;
         layout.flags = 1; // model space
         layout.block_record = model;
@@ -4124,7 +4224,7 @@ impl CadDocument {
         if let Some(record) = self.block_records.iter_mut().find(|r| r.handle == model) {
             record.layout = handle;
         }
-        self.objects.insert(handle, ObjectType::Layout(layout));
+        self.objects.insert(handle, ObjectType::Layout(Box::new(layout)));
     }
 
     /// Complete the root dictionary's `ACAD_LAYOUT` registration.
@@ -4450,6 +4550,57 @@ impl CadDocument {
     }
 
     pub fn extension_dictionary_handle(&self, owner: Handle) -> Option<Handle> {
+        self.extension_dictionary_handle_or(owner, || {
+            self.objects
+                .iter()
+                .find_map(|(handle, object)| match object {
+                    ObjectType::Dictionary(dictionary)
+                        if dictionary.owner == owner && !handle.is_null() =>
+                    {
+                        Some(*handle)
+                    }
+                    _ => None,
+                })
+        })
+    }
+
+    /// [`Self::extension_dictionary_handle`] with its last step, the walk over
+    /// every object for a dictionary `owner` owns, answered from `owned`
+    /// ([`Self::owned_dictionaries`]). For a caller that asks for many owners
+    /// while the document does not change: the DXF writer asks for every
+    /// table record, and walking every object each time made writing
+    /// quadratic in records times objects.
+    pub(crate) fn extension_dictionary_handle_in(
+        &self,
+        owner: Handle,
+        owned: &HashMap<Handle, Handle>,
+    ) -> Option<Handle> {
+        self.extension_dictionary_handle_or(owner, || owned.get(&owner).copied())
+    }
+
+    /// Each owner of a dictionary and that dictionary, the first one in the
+    /// order of `objects` for an owner of several: what the walk in
+    /// [`Self::extension_dictionary_handle`] finds for each owner, gathered in
+    /// one walk.
+    pub(crate) fn owned_dictionaries(&self) -> HashMap<Handle, Handle> {
+        let mut owned = HashMap::new();
+        for (handle, object) in &self.objects {
+            if let ObjectType::Dictionary(dictionary) = object {
+                if !handle.is_null() {
+                    owned.entry(dictionary.owner).or_insert(*handle);
+                }
+            }
+        }
+        owned
+    }
+
+    /// The steps of [`Self::extension_dictionary_handle`] before its walk over
+    /// every object, which `walk` takes.
+    fn extension_dictionary_handle_or(
+        &self,
+        owner: Handle,
+        walk: impl FnOnce() -> Option<Handle>,
+    ) -> Option<Handle> {
         // A record without a handle owns nothing; the search below would
         // otherwise return the root dictionary, whose owner is NULL too.
         if owner.is_null() {
@@ -4484,16 +4635,7 @@ impl CadDocument {
         if matches!(self.objects.get(&owner), Some(ObjectType::Dictionary(_))) {
             return None;
         }
-        self.objects
-            .iter()
-            .find_map(|(handle, object)| match object {
-                ObjectType::Dictionary(dictionary)
-                    if dictionary.owner == owner && !handle.is_null() =>
-                {
-                    Some(*handle)
-                }
-                _ => None,
-            })
+        walk()
     }
 
     /// Resolve a named XRecord in `owner`'s extension dictionary.
@@ -4539,6 +4681,23 @@ impl CadDocument {
         let reactors = self.reactors_by_handle.entry(object).or_default();
         if !reactors.contains(&reactor) {
             reactors.push(reactor);
+        }
+    }
+
+    /// Whether `object` is the DIMASSOC of a dimension that is no longer in
+    /// the drawing (erased). Such an association points at nothing a reader
+    /// can resolve, so the writers leave it out. One naming no dimension at
+    /// all is kept as it was read.
+    pub fn is_orphan_dimension_association(&self, object: &ObjectType) -> bool {
+        match object {
+            ObjectType::Associative(object) => match &object.data {
+                crate::objects::AssociativeData::DimensionAssociation(association) => {
+                    !association.dimension.is_null()
+                        && self.get_entity(association.dimension).is_none()
+                }
+                _ => false,
+            },
+            _ => false,
         }
     }
 
@@ -4607,7 +4766,10 @@ impl CadDocument {
 
     /// Mutable counterpart of [`CadDocument::named_objects_dictionary`].
     pub fn named_objects_dictionary_mut(&mut self) -> Option<&mut crate::objects::Dictionary> {
-        match self.objects.get_mut(&self.header.named_objects_dict_handle)? {
+        match self
+            .objects
+            .get_mut(&self.header.named_objects_dict_handle)?
+        {
             ObjectType::Dictionary(dict) => Some(dict),
             _ => None,
         }
@@ -4617,7 +4779,10 @@ impl CadDocument {
     pub fn ensure_named_objects_dictionary(&mut self) -> Handle {
         let mut root_handle = self.header.named_objects_dict_handle;
         if root_handle.is_null()
-            || !matches!(self.objects.get(&root_handle), Some(ObjectType::Dictionary(_)))
+            || !matches!(
+                self.objects.get(&root_handle),
+                Some(ObjectType::Dictionary(_))
+            )
         {
             root_handle = self.allocate_handle();
             let mut root = crate::objects::Dictionary::new();
@@ -4764,8 +4929,7 @@ impl CadDocument {
             }
         }
 
-        self.objects
-            .insert(group_handle, ObjectType::Group(group));
+        self.objects.insert(group_handle, ObjectType::Group(group));
 
         if let Some(ObjectType::Dictionary(dict)) = self.objects.get_mut(&group_dict_handle) {
             dict.insert(name, group_handle);
@@ -4791,11 +4955,7 @@ impl CadDocument {
         let name = {
             let dict = match self.objects.get(&group_dict_handle) {
                 Some(ObjectType::Dictionary(d)) => d,
-                _ => {
-                    return Err(crate::error::DxfError::Custom(
-                        "ACAD_GROUP missing".into(),
-                    ))
-                }
+                _ => return Err(crate::error::DxfError::Custom("ACAD_GROUP missing".into())),
             };
             let mut i = 1;
             loop {
@@ -4822,8 +4982,7 @@ impl CadDocument {
             }
         }
 
-        self.objects
-            .insert(group_handle, ObjectType::Group(group));
+        self.objects.insert(group_handle, ObjectType::Group(group));
 
         if let Some(ObjectType::Dictionary(dict)) = self.objects.get_mut(&group_dict_handle) {
             dict.insert(&name, group_handle);
@@ -5362,14 +5521,29 @@ impl CadDocument {
         let EntityType::Insert(insert) = self.get_entity(insert_handle)? else {
             return None;
         };
+        // The representation lies under the INSERT's extension dictionary:
+        // search down from it (as deep as an owner chain is followed), not
+        // through every representation of the drawing.
         if let Some(xdict) = insert.common.xdictionary_handle {
-            if let Some(definition) = self
-                .block_representations
-                .iter()
-                .find(|(rep, _)| self.owner_chain_reaches(**rep, xdict))
-                .map(|(_, definition)| *definition)
-            {
-                return Some(definition);
+            let mut level = vec![xdict];
+            for _ in 0..16 {
+                let mut next = Vec::new();
+                for handle in level {
+                    if let Some(definition) = self.block_representations.get(&handle) {
+                        if self.owner_chain_reaches(handle, xdict) {
+                            return Some(*definition);
+                        }
+                    }
+                    match self.objects.get(&handle) {
+                        Some(ObjectType::Dictionary(d)) => next.extend(d.entries.iter().map(|(_, h)| *h)),
+                        Some(ObjectType::DictionaryWithDefault(d)) => next.extend(d.entries.iter().map(|(_, h)| *h)),
+                        _ => {}
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                level = next;
             }
         }
         self.block_records
@@ -6096,6 +6270,59 @@ impl CadDocument {
             self.entity_index.insert(new_handle, index);
         }
 
+        // --- 1c-bis. Resolve APPID entries that share a handle ---
+        // A file can give an application id the handle of another record (an
+        // entry of another table, an entity, an object) or of an earlier
+        // application id. Writers would emit both under one handle, which
+        // CAD applications reject. The model refers to an application id by
+        // name only (`ExtendedDataRecord::application_name`), so the APPID
+        // entry takes a fresh handle and the other record keeps its own.
+        let mut taken: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        macro_rules! take_table {
+            ($tbl:expr) => {
+                for e in $tbl.iter() {
+                    taken.insert(e.handle().value());
+                }
+            };
+        }
+        take_table!(self.layers);
+        take_table!(self.line_types);
+        take_table!(self.text_styles);
+        take_table!(self.dim_styles);
+        take_table!(self.views);
+        take_table!(self.vports);
+        take_table!(self.ucss);
+        take_table!(self.vx_table);
+        take_table!(self.block_records);
+        for e in self.entities.iter() {
+            taken.insert(e.common().handle.value());
+        }
+        taken.extend(self.objects.keys().map(|handle| handle.value()));
+        for control in [
+            self.vports.handle(),
+            self.line_types.handle(),
+            self.layers.handle(),
+            self.text_styles.handle(),
+            self.views.handle(),
+            self.ucss.handle(),
+            self.app_ids.handle(),
+            self.dim_styles.handle(),
+            self.block_records.handle(),
+            self.vx_table.handle(),
+        ] {
+            taken.insert(control.value());
+        }
+        let mut next_handle = self.next_handle;
+        for entry in self.app_ids.iter_mut() {
+            let handle = entry.handle.value();
+            if handle != 0 && !taken.insert(handle) {
+                entry.handle = Handle::new(next_handle);
+                taken.insert(next_handle);
+                next_handle += 1;
+            }
+        }
+        self.next_handle = next_handle;
+
         // --- 1d. Resolve object handle collisions ---
         // Dictionary and other objects created by initialize_defaults() may
         // have handles that collide with file-sourced handles.
@@ -6278,6 +6505,18 @@ impl CadDocument {
                                     remap_map.get(&value.reserved_reference.value())
                                 {
                                     value.reserved_reference = *new_handle;
+                                }
+                                for reference in &mut value.point_references {
+                                    if let Some(new_handle) =
+                                        remap_map.get(&reference.subentity_object.value())
+                                    {
+                                        reference.subentity_object = *new_handle;
+                                    }
+                                    if let Some(new_handle) =
+                                        remap_map.get(&reference.reserved_reference.value())
+                                    {
+                                        reference.reserved_reference = *new_handle;
+                                    }
                                 }
                             }
                             DataObjectData::IdBuffer(value) => {
@@ -6760,13 +6999,7 @@ impl CadDocument {
             for eh in &br.entity_handles {
                 if let Some(&idx) = self.entity_index.get(eh) {
                     let entity = Arc::make_mut(&mut self.entities[idx]);
-                    let common = match entity {
-                        EntityType::Dimension(d) => {
-                            let base = d.base_mut();
-                            &mut base.common
-                        }
-                        _ => get_common_mut(entity),
-                    };
+                    let common = entity.common_mut();
                     if common.owner_handle.is_null() {
                         common.owner_handle = br_handle;
                     }
@@ -6779,17 +7012,7 @@ impl CadDocument {
         // (code 67 → entity_mode 1), model space otherwise.
         for entity in self.entities.iter_mut() {
             let entity = Arc::make_mut(entity);
-            let common = match entity {
-                EntityType::Dimension(d) => {
-                    let base = d.base_mut();
-                    &mut base.common
-                }
-                _ => {
-                    // For all other entity types, use as_entity_mut().set_handle pattern
-                    // but we need &mut EntityCommon directly — use a helper
-                    get_common_mut(entity)
-                }
-            };
+            let common = entity.common_mut();
             if common.owner_handle.is_null() {
                 common.owner_handle = if common.entity_mode == Some(1) {
                     paper_handle
@@ -6847,32 +7070,36 @@ impl CadDocument {
         self.resolve_table_style_names();
         self.resolve_group_names();
         self.resolve_xrecord_backed_properties();
-        if let Some(s) = self
-            .text_styles
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(&self.header.current_text_style_name))
-        {
-            let is_default_name = self.header.current_text_style_name.eq_ignore_ascii_case("Standard");
+        if let Some(s) = self.text_styles.iter().find(|s| {
+            s.name
+                .eq_ignore_ascii_case(&self.header.current_text_style_name)
+        }) {
+            let is_default_name = self
+                .header
+                .current_text_style_name
+                .eq_ignore_ascii_case("Standard");
             let handle_is_valid_custom = !self.header.current_text_style_handle.is_null()
-                && self
-                    .text_styles
-                    .iter()
-                    .any(|t| t.handle == self.header.current_text_style_handle && !t.name.eq_ignore_ascii_case("Standard"));
+                && self.text_styles.iter().any(|t| {
+                    t.handle == self.header.current_text_style_handle
+                        && !t.name.eq_ignore_ascii_case("Standard")
+                });
             if !is_default_name || !handle_is_valid_custom {
                 self.header.current_text_style_handle = s.handle;
             }
         }
-        if let Some(s) = self
-            .dim_styles
-            .iter()
-            .find(|s| s.name.eq_ignore_ascii_case(&self.header.current_dimstyle_name))
-        {
-            let is_default_name = self.header.current_dimstyle_name.eq_ignore_ascii_case("Standard");
+        if let Some(s) = self.dim_styles.iter().find(|s| {
+            s.name
+                .eq_ignore_ascii_case(&self.header.current_dimstyle_name)
+        }) {
+            let is_default_name = self
+                .header
+                .current_dimstyle_name
+                .eq_ignore_ascii_case("Standard");
             let handle_is_valid_custom = !self.header.current_dimstyle_handle.is_null()
-                && self
-                    .dim_styles
-                    .iter()
-                    .any(|d| d.handle == self.header.current_dimstyle_handle && !d.name.eq_ignore_ascii_case("Standard"));
+                && self.dim_styles.iter().any(|d| {
+                    d.handle == self.header.current_dimstyle_handle
+                        && !d.name.eq_ignore_ascii_case("Standard")
+                });
             if !is_default_name || !handle_is_valid_custom {
                 self.header.current_dimstyle_handle = s.handle;
             }
@@ -6927,60 +7154,6 @@ impl CadDocument {
                 }
             }
         }
-    }
-}
-
-/// Helper to get a mutable reference to EntityCommon for non-Dimension entities.
-fn get_common_mut(entity: &mut EntityType) -> &mut EntityCommon {
-    match entity {
-        EntityType::Point(e) => &mut e.common,
-        EntityType::Line(e) => &mut e.common,
-        EntityType::Circle(e) => &mut e.common,
-        EntityType::Arc(e) => &mut e.common,
-        EntityType::Ellipse(e) => &mut e.common,
-        EntityType::Polyline(e) => &mut e.common,
-        EntityType::Polyline2D(e) => &mut e.common,
-        EntityType::Polyline3D(e) => &mut e.common,
-        EntityType::LwPolyline(e) => &mut e.common,
-        EntityType::Text(e) => &mut e.common,
-        EntityType::MText(e) => &mut e.common,
-        EntityType::Spline(e) => &mut e.common,
-        EntityType::Helix(e) => &mut e.common,
-        EntityType::Dimension(d) => &mut d.base_mut().common,
-        EntityType::Hatch(e) => &mut e.common,
-        EntityType::Solid(e) => &mut e.common,
-        EntityType::Face3D(e) => &mut e.common,
-        EntityType::Insert(e) => &mut e.common,
-        EntityType::Block(e) => &mut e.common,
-        EntityType::BlockEnd(e) => &mut e.common,
-        EntityType::Ray(e) => &mut e.common,
-        EntityType::XLine(e) => &mut e.common,
-        EntityType::Viewport(e) => &mut e.common,
-        EntityType::AttributeDefinition(e) => &mut e.common,
-        EntityType::AttributeEntity(e) => &mut e.common,
-        EntityType::Leader(e) => &mut e.common,
-        EntityType::MultiLeader(e) => &mut e.common,
-        EntityType::MLine(e) => &mut e.common,
-        EntityType::Mesh(e) => &mut e.common,
-        EntityType::RasterImage(e) => &mut e.common,
-        EntityType::Solid3D(e) => &mut e.common,
-        EntityType::Region(e) => &mut e.common,
-        EntityType::Body(e) => &mut e.common,
-        EntityType::Surface(e) => &mut e.common,
-        EntityType::Table(e) => &mut e.common,
-        EntityType::Tolerance(e) => &mut e.common,
-        EntityType::PolyfaceMesh(e) => &mut e.common,
-        EntityType::Wipeout(e) => &mut e.common,
-        EntityType::Shape(e) => &mut e.common,
-        EntityType::Underlay(e) => &mut e.common,
-        EntityType::Light(e) => &mut e.common,
-        EntityType::SectionSymbol(e) => &mut e.common,
-        EntityType::ViewBorder(e) => &mut e.common,
-        EntityType::Seqend(e) => &mut e.common,
-        EntityType::Ole2Frame(e) => &mut e.common,
-        EntityType::PolygonMesh(e) => &mut e.common,
-        EntityType::Extended(e) => &mut e.common,
-        EntityType::Unknown(e) => &mut e.common,
     }
 }
 

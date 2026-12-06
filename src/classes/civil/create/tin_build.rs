@@ -1,0 +1,922 @@
+//! A surface's triangulation built from its definitions, in order: points
+//! go into a constrained Delaunay triangulation, lines become fixed edges,
+//! non-destructive lines and boundaries split the triangles they cross,
+//! boundaries hide triangles, edits change vertices and edges.
+
+use super::tin::{triangulate_in, Triangulation};
+use crate::classes::civil::{TinBoundaryType, TinBreaklineType, TinDefinition, TinLines, TinOperation};
+use crate::types::{Vector2, Vector3};
+use std::collections::{HashMap, HashSet};
+
+const EPS: f64 = 1e-9;
+
+fn orient(a: Vector3, b: Vector3, c: Vector3) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn in_circle(a: Vector3, b: Vector3, c: Vector3, p: Vector3) -> bool {
+    let (ax, ay, bx, by, cx, cy) = (a.x - p.x, a.y - p.y, b.x - p.x, b.y - p.y, c.x - p.x, c.y - p.y);
+    (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay) > EPS
+}
+
+fn same_plan(a: Vector3, b: Vector3) -> bool {
+    (a.x - b.x).abs() < EPS && (a.y - b.y).abs() < EPS
+}
+
+/// `p` strictly between `a` and `b` on the segment `a b`.
+fn on_segment(a: Vector3, b: Vector3, p: Vector3) -> bool {
+    let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+    if orient(a, b, p).abs() > EPS * len.max(1.0) {
+        return false;
+    }
+    let t = ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / (len * len);
+    t > EPS && t < 1.0 - EPS
+}
+
+/// How near a fixed edge a new vertex lies on it. Civil 3D 2027 splits a
+/// breakline edge with a vertex 0.000095 off it and keeps one 0.0001 off
+/// (acadrust#896, #898).
+// ponytail: an absolute plan distance from that one sweep; relate it to
+// the drawing's units or extents once a case tells them apart.
+const SNAP: f64 = 1e-4;
+
+/// The plan distance from `p` to the segment `a b`, when `p` lies beside
+/// its inside.
+fn beside(a: Vector3, b: Vector3, p: Vector3) -> Option<f64> {
+    let len = ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+    if len < EPS {
+        return None;
+    }
+    let t = ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / (len * len);
+    (t > EPS && t < 1.0 - EPS).then(|| orient(a, b, p).abs() / len)
+}
+
+/// Segments `a b` and `c d` cross at a point inside both.
+fn crosses(a: Vector3, b: Vector3, c: Vector3, d: Vector3) -> bool {
+    let (d1, d2, d3, d4) = (orient(a, b, c), orient(a, b, d), orient(c, d, a), orient(c, d, b));
+    d1 * d2 < -EPS && d3 * d4 < -EPS
+}
+
+fn inside(polygon: &[Vector3], p: Vector3) -> bool {
+    let mut inside = false;
+    let n = polygon.len();
+    for i in 0..n {
+        let (a, b) = (polygon[i], polygon[(i + 1) % n]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+fn key(a: usize, b: usize) -> (usize, usize) {
+    (a.min(b), a.max(b))
+}
+
+struct Mesh {
+    vertices: Vec<Vector3>,
+    triangles: Vec<[usize; 3]>,
+    hidden: Vec<bool>,
+    fixed: HashSet<(usize, usize)>,
+    clip: Option<Vec<Vector3>>,
+    /// Directed edge → the triangle holding it, kept with `triangles`.
+    edges: HashMap<(usize, usize), usize>,
+    /// Triangles using each vertex.
+    uses: Vec<u32>,
+}
+
+// ponytail: point location and the crossing searches of `force` and
+// `drape` still scan every triangle or edge (no allocation, but linear per
+// step); a walk from a known triangle when that dominates.
+impl Mesh {
+    fn new(vertices: Vec<Vector3>, triangles: Vec<[usize; 3]>) -> Self {
+        let mut mesh = Mesh { uses: vec![0; vertices.len()], vertices, triangles: Vec::new(), hidden: Vec::new(), fixed: HashSet::new(), clip: None, edges: HashMap::new() };
+        for tri in triangles {
+            mesh.push(tri, false);
+        }
+        mesh
+    }
+
+    fn link(&mut self, t: usize) {
+        let tri = self.triangles[t];
+        for k in 0..3 {
+            self.edges.insert((tri[k], tri[(k + 1) % 3]), t);
+        }
+    }
+
+    fn unlink(&mut self, t: usize) {
+        let tri = self.triangles[t];
+        for k in 0..3 {
+            let e = (tri[k], tri[(k + 1) % 3]);
+            if self.edges.get(&e) == Some(&t) {
+                self.edges.remove(&e);
+            }
+        }
+    }
+
+    fn push(&mut self, tri: [usize; 3], hidden: bool) {
+        self.triangles.push(tri);
+        self.hidden.push(hidden);
+        self.uses.resize(self.vertices.len(), 0);
+        for v in tri {
+            self.uses[v] += 1;
+        }
+        self.link(self.triangles.len() - 1);
+    }
+
+    /// Removes triangle `t`; the last one takes its index.
+    fn drop_triangle(&mut self, t: usize) {
+        self.unlink(t);
+        for v in self.triangles[t] {
+            self.uses[v] -= 1;
+        }
+        self.triangles.swap_remove(t);
+        self.hidden.swap_remove(t);
+        if t < self.triangles.len() {
+            self.link(t);
+        }
+    }
+
+    fn replace(&mut self, t: usize, tri: [usize; 3]) {
+        self.unlink(t);
+        for v in self.triangles[t] {
+            self.uses[v] -= 1;
+        }
+        for v in tri {
+            self.uses[v] += 1;
+        }
+        self.triangles[t] = tri;
+        self.link(t);
+    }
+
+    fn used(&self, i: usize) -> bool {
+        self.uses.get(i).is_some_and(|n| *n > 0)
+    }
+
+    fn locate(&self, p: Vector3) -> Option<usize> {
+        self.triangles.iter().position(|&[a, b, c]| {
+            let v = &self.vertices;
+            orient(v[a], v[b], p) >= -EPS && orient(v[b], v[c], p) >= -EPS && orient(v[c], v[a], p) >= -EPS
+        })
+    }
+
+    fn vertex_at(&self, p: Vector3) -> Option<usize> {
+        (0..self.vertices.len()).find(|i| self.used(*i) && same_plan(self.vertices[*i], p))
+    }
+
+    /// Inserts `p`; a vertex already at its plan position takes its
+    /// elevation. Delaunay insertion grows the cavity across free edges;
+    /// `split` only splits the triangle (or the two at an edge) holding it.
+    fn insert(&mut self, p: Vector3, split: bool) -> Option<usize> {
+        if let Some(i) = self.vertex_at(p) {
+            self.vertices[i].z = p.z;
+            return Some(i);
+        }
+        let start = self.locate(p)?;
+        let i = self.vertices.len();
+        // A fixed edge through `p` is split; outside a drape one passing
+        // within SNAP of it too, unless another fixed edge (not meeting it)
+        // lies less than three times as far: in a narrow strip between two
+        // edges Civil 3D 2027 splits only below a quarter of its width
+        // (acadrust#898).
+        let mut cut: Vec<(usize, usize)> = if split {
+            self.fixed.iter().copied().filter(|&(a, b)| on_segment(self.vertices[a], self.vertices[b], p)).collect()
+        } else {
+            let near: Vec<((usize, usize), f64)> = self.fixed.iter().filter_map(|&(a, b)| beside(self.vertices[a], self.vertices[b], p).filter(|d| *d < 3.0 * SNAP).map(|d| ((a, b), d))).collect();
+            let meet = |(a, b): (usize, usize), (c, d): (usize, usize)| a == c || a == d || b == c || b == d;
+            near.iter().filter(|(e, d)| *d < SNAP && near.iter().all(|(f, df)| meet(*e, *f) || 3.0 * d < *df)).map(|(e, _)| *e).collect()
+        };
+        let edges = &self.edges;
+        let mut split_only = split;
+        let (mut cavity, border) = loop {
+            let mut cavity = vec![start];
+            let mut seen: HashSet<usize> = cavity.iter().copied().collect();
+            let mut k = 0;
+            while k < cavity.len() {
+                let tri = self.triangles[cavity[k]];
+                k += 1;
+                for e in 0..3 {
+                    let (a, b) = (tri[e], tri[(e + 1) % 3]);
+                    let Some(&n) = edges.get(&(b, a)) else { continue };
+                    if seen.contains(&n) {
+                        continue;
+                    }
+                    let v = &self.vertices;
+                    let [x, y, z] = self.triangles[n];
+                    let on_edge = orient(v[a], v[b], p).abs() < EPS;
+                    let grow = if split_only { on_edge } else { cut.contains(&key(a, b)) || on_edge || (!self.fixed.contains(&key(a, b)) && in_circle(v[x], v[y], v[z], p)) };
+                    if grow {
+                        seen.insert(n);
+                        cavity.push(n);
+                    }
+                }
+            }
+            let mut border = Vec::new();
+            for t in &cavity {
+                let tri = self.triangles[*t];
+                for e in 0..3 {
+                    let (a, b) = (tri[e], tri[(e + 1) % 3]);
+                    if !edges.get(&(b, a)).is_some_and(|n| seen.contains(n)) {
+                        border.push((a, b));
+                    }
+                }
+            }
+            // A cavity fan is valid only when the inserted point can see its boundary.
+            if border.iter().all(|&(a, b)| orient(self.vertices[a], self.vertices[b], p) >= -EPS) {
+                break (cavity, border);
+            }
+            if split_only {
+                return None;
+            }
+            cut.retain(|&(a, b)| on_segment(self.vertices[a], self.vertices[b], p));
+            split_only = true;
+        };
+        let hidden = cavity.iter().all(|t| self.hidden[*t]);
+        self.vertices.push(p);
+        for edge in &cut {
+            self.fixed.remove(edge);
+        }
+        cavity.sort_unstable();
+        for t in cavity.iter().rev() {
+            self.drop_triangle(*t);
+        }
+        for (a, b) in border {
+            if orient(self.vertices[a], self.vertices[b], p).abs() > EPS {
+                self.push([a, b, i], hidden);
+            }
+        }
+        for (a, b) in cut {
+            self.fixed.insert(key(a, i));
+            self.fixed.insert(key(i, b));
+        }
+        Some(i)
+    }
+
+    /// Flips the edge `a b` of triangles `[a, b, x]` and `[b, a, y]` to `x y`.
+    fn flip(&mut self, a: usize, b: usize) -> Option<(usize, usize)> {
+        let (t1, t2) = (*self.edges.get(&(a, b))?, *self.edges.get(&(b, a))?);
+        let x = *self.triangles[t1].iter().find(|v| **v != a && **v != b)?;
+        let y = *self.triangles[t2].iter().find(|v| **v != a && **v != b)?;
+        let v = &self.vertices;
+        // The quad x a y b must be convex.
+        if orient(v[x], v[a], v[y]) <= EPS || orient(v[y], v[b], v[x]) <= EPS {
+            return None;
+        }
+        let hidden = self.hidden[t1] && self.hidden[t2];
+        self.replace(t1, [x, a, y]);
+        self.replace(t2, [y, b, x]);
+        self.hidden[t1] = hidden;
+        self.hidden[t2] = hidden;
+        Some((x, y))
+    }
+
+    /// Lawson flips from `queue` until those edges and the ones the flips
+    /// make are Delaunay.
+    fn legalize(&mut self, mut queue: Vec<(usize, usize)>) {
+        let mut budget = 100_000;
+        while let Some((a, b)) = queue.pop() {
+            budget -= 1;
+            if budget == 0 || self.fixed.contains(&key(a, b)) {
+                continue;
+            }
+            let (Some(&t), Some(&n)) = (self.edges.get(&(a, b)), self.edges.get(&(b, a))) else { continue };
+            let Some(&y) = self.triangles[n].iter().find(|v| **v != a && **v != b) else { continue };
+            let [p, q, r] = self.triangles[t];
+            let v = &self.vertices;
+            if !in_circle(v[p], v[q], v[r], v[y]) {
+                continue;
+            }
+            if let Some((x, y)) = self.flip(a, b) {
+                queue.extend([(x, a), (a, y), (y, b), (b, x)]);
+            }
+        }
+    }
+
+    /// Makes `a b` a fixed edge by flipping the edges that cross it. A
+    /// line through another vertex is left as the triangulation has it,
+    /// as the application does.
+    fn force(&mut self, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        if (0..self.vertices.len()).any(|m| m != a && m != b && self.used(m) && on_segment(self.vertices[a], self.vertices[b], self.vertices[m])) {
+            return;
+        }
+        let (pa, pb) = (self.vertices[a], self.vertices[b]);
+        // An existing fixed edge cannot be flipped, so reject before changing the mesh.
+        if self.fixed.iter().any(|&(u, v)| {
+            (self.edges.contains_key(&(u, v)) || self.edges.contains_key(&(v, u)))
+                && crosses(pa, pb, self.vertices[u], self.vertices[v])
+        }) {
+            return;
+        }
+        let mut made = Vec::new();
+        for _ in 0..10_000 {
+            if self.edges.contains_key(&(a, b)) || self.edges.contains_key(&(b, a)) {
+                self.fixed.insert(key(a, b));
+                self.legalize(made);
+                return;
+            }
+            let mut crossing: Vec<(usize, usize)> = self.edges.keys().filter(|(u, v)| u < v && crosses(pa, pb, self.vertices[*u], self.vertices[*v])).copied().collect();
+            // The map's order is not the mesh's: take them in index order.
+            crossing.sort_unstable();
+            let flipped = crossing.iter().find_map(|(u, v)| if self.fixed.contains(&key(*u, *v)) { None } else { self.flip(*u, *v) });
+            match flipped {
+                Some(e) => made.push(e),
+                // Only fixed or unflippable edges cross: the line is not forced.
+                None => return,
+            }
+        }
+    }
+
+    /// Elevation of the drawn surface at `p` (plan), from the triangle holding it.
+    fn elevation(&self, p: Vector2) -> Option<f64> {
+        let q = Vector3::new(p.x, p.y, 0.0);
+        let [a, b, c] = self.triangles[self.locate(q)?];
+        let (a, b, c) = (self.vertices[a], self.vertices[b], self.vertices[c]);
+        let area = orient(a, b, c);
+        let (wa, wb) = (orient(b, c, q) / area, orient(c, a, q) / area);
+        Some(wa * a.z + wb * b.z + (1.0 - wa - wb) * c.z)
+    }
+
+    /// Lays `line` (closed when `closed`) on the drawn surface without
+    /// moving its edges: from each vertex to the next, the line's points
+    /// and its crossings with the edges as they are when it gets there
+    /// split the triangles, each at the elevation of the surface there.
+    fn drape(&mut self, line: &[Vector3], closed: bool) {
+        let n = if closed { line.len() } else { line.len().saturating_sub(1) };
+        let mut last: Option<usize> = None;
+        for k in 0..n {
+            let (a, b) = (line[k], line[(k + 1) % line.len()]);
+            let mut at = a;
+            for _ in 0..10_000 {
+                let Some(z) = self.elevation(Vector2::new(at.x, at.y)) else { break };
+                let i = self.insert(Vector3::new(at.x, at.y, z), true);
+                if let (Some(p), Some(i)) = (last, i) {
+                    if p != i {
+                        self.fixed.insert(key(p, i));
+                    }
+                }
+                last = i.or(last);
+                let next = self.edges.keys().filter(|(u, v)| u < v).filter_map(|&(u, v)| {
+                    let (c, d) = (self.vertices[u], self.vertices[v]);
+                    crosses(at, b, c, d).then(|| {
+                        let t = orient(c, d, at) / (orient(c, d, at) - orient(c, d, b));
+                        (t, Vector3::new(at.x + (b.x - at.x) * t, at.y + (b.y - at.y) * t, 0.0))
+                    })
+                })
+                // A positive t may still round back to the current plan position.
+                .filter(|(_, p)| p.x != at.x || p.y != at.y)
+                .min_by(|x, y| x.0.total_cmp(&y.0));
+                match next {
+                    Some((_, p)) => at = p,
+                    None if !same_plan(at, b) && (k + 1 < n || !closed) => at = b,
+                    None => break,
+                }
+            }
+        }
+    }
+
+    /// Breaklines and contours (proximity: between the nearest vertices;
+    /// non-destructive: laid on the surface).
+    fn lines(&mut self, lines: &TinLines, kind: Option<TinBreaklineType>) {
+        for line in &lines.polylines {
+            if self.clip.as_ref().is_some_and(|c| line.iter().any(|p| !inside(c, *p))) {
+                continue;
+            }
+            let mut ids = Vec::new();
+            match kind {
+                Some(TinBreaklineType::NonDestructive) => {
+                    self.drape(line, false);
+                    continue;
+                }
+                Some(TinBreaklineType::Proximity) => {
+                    for p in line {
+                        let d = |i: &usize| (self.vertices[*i].x - p.x).powi(2) + (self.vertices[*i].y - p.y).powi(2);
+                        ids.extend((4..self.vertices.len()).filter(|v| self.used(*v)).min_by(|m, n| d(m).total_cmp(&d(n))));
+                    }
+                }
+                _ => {
+                    let line = &weed(line, lines.weeding_distance, lines.weeding_angle);
+                    for (k, p) in line.iter().enumerate() {
+                        if k > 0 && lines.maximum_distance > 0.0 {
+                            let q = line[k - 1];
+                            let n = ((((p.x - q.x).powi(2) + (p.y - q.y).powi(2)).sqrt() / lines.maximum_distance).ceil() as usize).max(1);
+                            for s in 1..n {
+                                let t = s as f64 / n as f64;
+                                let at = Vector3::new(q.x + (p.x - q.x) * t, q.y + (p.y - q.y) * t, q.z + (p.z - q.z) * t);
+                                // A supplementing point on a vertex leaves it as it is.
+                                ids.extend(self.vertex_at(at).or_else(|| self.insert(at, false)));
+                            }
+                        }
+                        ids.extend(self.insert(*p, false));
+                    }
+                }
+            }
+            for w in ids.windows(2) {
+                self.force(w[0], w[1]);
+            }
+        }
+    }
+
+    fn boundary(&mut self, boundary_type: TinBoundaryType, non_destructive: bool, lines: &TinLines) {
+        for line in &lines.polylines {
+            if line.len() < 3 {
+                continue;
+            }
+            let polygon = if same_plan(line[0], line[line.len() - 1]) { line[..line.len() - 1].to_vec() } else { line.clone() };
+            if boundary_type == TinBoundaryType::DataClip {
+                self.clip = Some(polygon);
+                continue;
+            }
+            if non_destructive {
+                self.drape(&polygon, true);
+            }
+            for t in 0..self.triangles.len() {
+                let tri = self.triangles[t].map(|v| self.vertices[v]);
+                let centre = Vector3::new((tri[0].x + tri[1].x + tri[2].x) / 3.0, (tri[0].y + tri[1].y + tri[2].y) / 3.0, 0.0);
+                let all_in = tri.iter().all(|p| inside(&polygon, *p) || polygon.iter().any(|q| same_plan(*q, *p)));
+                let any_in = inside(&polygon, centre);
+                match boundary_type {
+                    TinBoundaryType::Outer => self.hidden[t] |= if non_destructive { !any_in } else { !all_in },
+                    TinBoundaryType::Hide => self.hidden[t] |= if non_destructive { any_in } else { all_in },
+                    TinBoundaryType::Show => {
+                        if any_in {
+                            self.hidden[t] = false;
+                        }
+                    }
+                    TinBoundaryType::DataClip => {}
+                }
+            }
+        }
+    }
+
+    /// Removes vertex `i` and fills its hole.
+    fn remove(&mut self, i: usize) {
+        let around: Vec<usize> = (0..self.triangles.len()).filter(|t| self.triangles[*t].contains(&i)).collect();
+        if around.is_empty() {
+            return;
+        }
+        // The hole's outline: the far edge of every triangle around `i`, chained.
+        let mut next = HashMap::new();
+        let hidden = around.iter().all(|t| self.hidden[*t]);
+        for t in &around {
+            let tri = self.triangles[*t];
+            let Some(k) = tri.iter().position(|v| *v == i) else { continue };
+            next.insert(tri[(k + 1) % 3], tri[(k + 2) % 3]);
+        }
+        let Some(&first) = next.keys().min() else { return };
+        let mut ring = vec![first];
+        while let Some(&n) = next.get(ring.last().unwrap()) {
+            if n == first || ring.len() > next.len() {
+                break;
+            }
+            ring.push(n);
+        }
+        for t in around.iter().rev() {
+            self.drop_triangle(*t);
+        }
+        self.fixed.retain(|(a, b)| *a != i && *b != i);
+        let mut made = Vec::new();
+        // Ears in order of the power of the removed point to their circle
+        // (the highest is a Delaunay ear), the first in the outline on a tie.
+        let removed = self.vertices[i];
+        while ring.len() > 3 {
+            let n = ring.len();
+            let v = &self.vertices;
+            let power = |k: usize| -> Option<f64> {
+                let (a, b, c) = (v[ring[(k + n - 1) % n]], v[ring[k]], v[ring[(k + 1) % n]]);
+                if orient(a, b, c) <= EPS || ring.iter().any(|p| ![ring[(k + n - 1) % n], ring[k], ring[(k + 1) % n]].contains(p) && orient(a, b, v[*p]) > 0.0 && orient(b, c, v[*p]) > 0.0 && orient(c, a, v[*p]) > 0.0) {
+                    return None;
+                }
+                let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+                let (a2, b2, c2) = (a.x * a.x + a.y * a.y, b.x * b.x + b.y * b.y, c.x * c.x + c.y * c.y);
+                let ux = (a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d;
+                let uy = (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d;
+                let r2 = (a.x - ux).powi(2) + (a.y - uy).powi(2);
+                Some((removed.x - ux).powi(2) + (removed.y - uy).powi(2) - r2)
+            };
+            let Some(k) = (0..n).filter_map(|k| power(k).map(|p| (k, p))).fold(None, |best: Option<(usize, f64)>, (k, p)| match best {
+                Some((_, b)) if b >= p - 1e-9 => best,
+                _ => Some((k, p)),
+            }).map(|b| b.0) else {
+                break;
+            };
+            let (a, c) = (ring[(k + n - 1) % n], ring[(k + 1) % n]);
+            self.push([a, ring[k], c], hidden);
+            made.push((a, c));
+            ring.remove(k);
+        }
+        if ring.len() == 3 {
+            self.push([ring[0], ring[1], ring[2]], hidden);
+        }
+        self.legalize(made);
+    }
+
+    /// The edge nearest plan point `p`.
+    fn edge_at(&self, p: Vector2) -> Option<(usize, usize)> {
+        let q = Vector3::new(p.x, p.y, 0.0);
+        let dist = |u: usize, v: usize| {
+            let (s, e) = (self.vertices[u], self.vertices[v]);
+            let len2 = (e.x - s.x).powi(2) + (e.y - s.y).powi(2);
+            let t = (((q.x - s.x) * (e.x - s.x) + (q.y - s.y) * (e.y - s.y)) / len2).clamp(0.0, 1.0);
+            (s.x + (e.x - s.x) * t - q.x).hypot(s.y + (e.y - s.y) * t - q.y)
+        };
+        self.edges.keys().copied().filter(|(a, b)| a < b).min_by(|(a, b), (c, d)| dist(*a, *b).total_cmp(&dist(*c, *d)))
+    }
+
+    /// Inserts data points, unless a data clip leaves them out.
+    fn add(&mut self, p: Vector3) -> Option<usize> {
+        if self.clip.as_ref().is_some_and(|c| !inside(c, p)) {
+            return None;
+        }
+        self.insert(p, false)
+    }
+
+    fn apply(&mut self, operation: &TinOperation) {
+        match operation {
+            TinOperation::AddPoints(points) | TinOperation::DrawingObjects { object_type: 0, points, .. } => {
+                for p in points {
+                    self.add(*p);
+                }
+            }
+            TinOperation::DrawingObjects { points, maintain_edges, .. } => {
+                let ids: Vec<Option<usize>> = points.iter().map(|p| self.add(*p)).collect();
+                if *maintain_edges {
+                    for w in ids.chunks(2) {
+                        if let [Some(a), Some(b)] = w {
+                            self.force(*a, *b);
+                        }
+                    }
+                }
+            }
+            // An edit, not data: a data clip does not apply.
+            TinOperation::AddVertex(p) => {
+                self.insert(*p, false);
+            }
+            TinOperation::Breaklines(kind, lines) => self.lines(lines, Some(*kind)),
+            TinOperation::Contours(lines) => self.lines(lines, None),
+            TinOperation::Boundary { boundary_type, non_destructive, lines } => self.boundary(*boundary_type, *non_destructive, lines),
+            TinOperation::DeleteVertex(p) => {
+                if let Some(i) = self.vertex_at(Vector3::new(p.x, p.y, 0.0)) {
+                    self.remove(i);
+                }
+            }
+            TinOperation::MoveVertex { from, to } => {
+                if let Some(i) = self.vertex_at(Vector3::new(from.x, from.y, 0.0)) {
+                    let z = self.vertices[i].z;
+                    self.remove(i);
+                    self.insert(Vector3::new(to.x, to.y, z), false);
+                }
+            }
+            TinOperation::VertexElevation(p) => {
+                if let Some(i) = self.vertex_at(*p) {
+                    self.vertices[i].z = p.z;
+                }
+            }
+            TinOperation::SwapEdge(p) => {
+                if let Some((a, b)) = self.edge_at(*p) {
+                    if let Some((x, y)) = self.flip(a, b).or_else(|| self.flip(b, a)) {
+                        self.fixed.insert(key(x, y));
+                    }
+                }
+            }
+            TinOperation::AddLine(a, b) => {
+                if let (Some(a), Some(b)) = (self.vertex_at(Vector3::new(a.x, a.y, 0.0)), self.vertex_at(Vector3::new(b.x, b.y, 0.0))) {
+                    self.force(a, b);
+                }
+            }
+            TinOperation::DeleteLine(p) => {
+                if let Some((a, b)) = self.edge_at(*p) {
+                    for t in 0..self.triangles.len() {
+                        let tri = self.triangles[t];
+                        if tri.contains(&a) && tri.contains(&b) {
+                            self.hidden[t] = true;
+                        }
+                    }
+                }
+            }
+            TinOperation::Raise(d) => {
+                for v in self.vertices.iter_mut().skip(4) {
+                    v.z += d;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The triangulation of `definitions` (the four bounding corners first,
+/// then the vertices in use) and the hidden flag of each triangle.
+/// Weeding of a breakline: an inner vertex goes when the two segments
+/// through it (from the last vertex kept) are shorter together than
+/// `distance` and the chord replacing them misses it, seen from either
+/// end, by less than `angle` degrees. Measured against Civil 3D 2027
+/// (acadrust#895): the thresholds of its sweep fall exactly there.
+fn weed(line: &[Vector3], distance: f64, angle: f64) -> Vec<Vector3> {
+    let plan = |a: Vector3, b: Vector3| (b.x - a.x).hypot(b.y - a.y);
+    // Angle at `a` between the directions to `b` and to `c`, in degrees.
+    let apart = |a: Vector3, b: Vector3, c: Vector3| {
+        let turn = (c.y - a.y).atan2(c.x - a.x) - (b.y - a.y).atan2(b.x - a.x);
+        turn.sin().atan2(turn.cos()).abs().to_degrees()
+    };
+    let mut kept: Vec<Vector3> = Vec::with_capacity(line.len());
+    for (k, v) in line.iter().copied().enumerate() {
+        if let (Some(&a), Some(&b)) = (kept.last(), line.get(k + 1)) {
+            if plan(a, v) + plan(v, b) < distance {
+                let redundant = if angle == 0.0 {
+                    // Civil still weeds straight 3D stations at zero angle.
+                    // A plan-collinear elevation kink must remain a breakline control.
+                    let before = v - a;
+                    let after = b - v;
+                    // At survey coordinates the source XYZ values already
+                    // carry rounding at their original coordinate scale.
+                    let coordinate_scale = |p: Vector3| p.x.abs().max(p.y.abs()).max(p.z.abs());
+                    let scale = coordinate_scale(a).max(coordinate_scale(v)).max(coordinate_scale(b));
+                    let roundoff = 4.0 * f64::EPSILON * scale;
+                    before.dot(&after) > 0.0
+                        && before.cross(&after).length() <= roundoff * (b - a).length()
+                } else {
+                    apart(a, b, v).max(apart(b, a, v)) < angle
+                };
+                if redundant {
+                    continue;
+                }
+            }
+        }
+        kept.push(v);
+    }
+    kept
+}
+
+pub(super) fn build(definitions: &[TinDefinition]) -> Option<(Triangulation, Vec<bool>)> {
+    // Every position a definition brings in spans the corners.
+    let mut all: Vec<Vector3> = Vec::new();
+    for d in definitions {
+        match &d.operation {
+            TinOperation::AddPoints(p) | TinOperation::DrawingObjects { points: p, .. } => all.extend(p),
+            TinOperation::AddVertex(p) => all.push(*p),
+            TinOperation::Breaklines(_, l) | TinOperation::Contours(l) => all.extend(l.polylines.iter().flatten()),
+            _ => {}
+        }
+    }
+    if all.is_empty() {
+        return None;
+    }
+    // A first list of points distinct in plan is triangulated in one pass
+    // (the same Delaunay triangulation the insertions below make, without
+    // their per-point scans of the whole mesh).
+    let mut seen = HashSet::new();
+    let seed: Vec<Vector3> = match definitions.first().map(|d| &d.operation) {
+        Some(TinOperation::AddPoints(p)) if p.iter().all(|q| seen.insert((q.x.to_bits(), q.y.to_bits()))) => p.clone(),
+        // Drawing points, as their insertions one by one give them: a
+        // point at a position in plan already taken gives that vertex its
+        // elevation.
+        Some(TinOperation::DrawingObjects { object_type: 0, points, .. }) => {
+            let mut at: HashMap<(u64, u64), usize> = HashMap::new();
+            let mut seed: Vec<Vector3> = Vec::new();
+            for q in points {
+                match at.entry((q.x.to_bits(), q.y.to_bits())) {
+                    std::collections::hash_map::Entry::Occupied(e) => seed[*e.get()].z = q.z,
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(seed.len());
+                        seed.push(*q);
+                    }
+                }
+            }
+            seed
+        }
+        _ => Vec::new(),
+    };
+    // The corners 100 outside the extents; the lower two at the lowest
+    // elevation, the upper two at the highest.
+    let start = triangulate_in(&all, &seed);
+    let (low, high) = all.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), p| (l.min(p.z), h.max(p.z)));
+    let mut vertices = start.vertices;
+    for (k, c) in vertices[..4].iter_mut().enumerate() {
+        c.z = if k < 2 { low } else { high };
+    }
+    let mut mesh = Mesh::new(vertices, start.triangles);
+    for d in &definitions[usize::from(!seed.is_empty())..] {
+        mesh.apply(&d.operation);
+    }
+    // Keep the corners and the vertices in use, in order.
+    let used: HashSet<usize> = mesh.triangles.iter().flatten().copied().collect();
+    let mut index = vec![usize::MAX; mesh.vertices.len()];
+    let mut vertices = Vec::new();
+    for (i, v) in mesh.vertices.iter().enumerate() {
+        if i < 4 || used.contains(&i) {
+            index[i] = vertices.len();
+            vertices.push(*v);
+        }
+    }
+    let triangles: Vec<[usize; 3]> = mesh.triangles.iter().map(|t| t.map(|v| index[v])).collect();
+    let hidden = mesh.triangles.iter().zip(&mesh.hidden).map(|(t, h)| *h || t.iter().any(|v| *v < 4)).collect();
+    (vertices.len() >= 7).then_some((Triangulation { vertices, triangles }, hidden))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn snapping_near_a_fixed_edge_keeps_triangle_orientation() {
+        let v = Vector3::new;
+        let mut mesh = Mesh {
+            fixed: HashSet::from([(0, 1)]),
+            ..Mesh::new(vec![v(0.0, 0.0, 0.0), v(2.0, 0.0, 0.0), v(5.0, -0.00001, 0.0), v(0.0, 1.0, 0.0)], vec![[0, 1, 3], [1, 0, 2]])
+        };
+
+        assert_eq!(mesh.insert(v(1.0, 0.00005, 0.7), false), Some(4));
+        assert!(mesh.triangles.iter().all(|triangle| {
+            let [a, b, c] = triangle.map(|index| mesh.vertices[index]);
+            orient(a, b, c) > 0.0
+        }), "TIN insertion must keep all faces counterclockwise");
+        assert!(mesh.fixed.contains(&(0, 1)));
+    }
+
+    use super::*;
+
+    /// acadrust#896: a vertex of the second line 0.000075 off the first
+    /// line's short edge splits it, so both its edges are kept; 0.0002 off
+    /// it does not.
+    #[test]
+    fn a_breakline_vertex_next_to_a_fixed_edge_splits_it() {
+        let v = Vector3::new;
+        let def = |operation| TinDefinition { operation, id: [0; 16], texts: Vec::new(), sources: Vec::new() };
+        let line = |pl: Vec<Vector3>| TinOperation::Breaklines(TinBreaklineType::Standard, TinLines { objects: 0, polylines: vec![pl], mid_ordinate: 0.1, maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0 });
+        // (offset, second line first, short edge omitted and the second's kept)
+        for (off, reversed, split) in [(0.000075, false, true), (0.0002, false, false), (0.000075, true, true)] {
+            let first = vec![v(-3.0, -0.12, 0.0), v(-0.2, off, 0.0), v(0.3, off, 0.0), v(3.0, -0.12, 0.0)];
+            let second = vec![v(-4.0, 0.2, 0.3), v(0.0, 0.0, 0.3), v(4.0, 0.2, 0.3)];
+            let support = vec![v(-6.0, -3.0, 0.0), v(6.0, -3.0, 0.0), v(6.0, 3.0, 0.3), v(-6.0, 3.0, 0.3)];
+            let lines = if reversed { [def(line(second)), def(line(first))] } else { [def(line(first)), def(line(second))] };
+            let (tin, hidden) = build(&[&[def(TinOperation::AddPoints(support))][..], &lines[..]].concat()).unwrap();
+            let at = |x: f64, y: f64| tin.vertices.iter().position(|p| p.x == x && p.y == y).unwrap();
+            let edge = |a: usize, b: usize| tin.triangles.iter().zip(&hidden).any(|(t, h)| !h && t.contains(&a) && t.contains(&b));
+            let (s, m, e) = (at(-4.0, 0.2), at(0.0, 0.0), at(4.0, 0.2));
+            assert_eq!((edge(at(-0.2, off), at(0.3, off)), edge(s, m) && edge(m, e)), (!split, split), "{off} {reversed}");
+        }
+    }
+
+    /// acadrust#898: a point in a 0.00025 wide strip between two fixed
+    /// edges splits the nearer one only below a quarter of the width
+    /// (Civil 3D 2027's sweep); (lower kept, upper kept) by the point's y.
+    #[test]
+    fn a_point_in_a_narrow_strip_splits_only_the_much_nearer_edge() {
+        let v = Vector3::new;
+        let def = |operation| TinDefinition { operation, id: [0; 16], texts: Vec::new(), sources: Vec::new() };
+        let line = |pl: Vec<Vector3>| TinOperation::Breaklines(TinBreaklineType::Standard, TinLines { objects: 0, polylines: vec![pl], mid_ordinate: 0.1, maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0 });
+        for (y, kept) in [(0.00006, (false, true)), (0.000095, (true, true)), (0.00013, (true, true)), (0.000165, (true, true)), (0.0002, (true, false))] {
+            let support = vec![v(-6.0, -3.0, 0.0), v(6.0, -3.0, 0.0), v(6.0, 3.0, 0.3), v(-6.0, 3.0, 0.3)];
+            let defs = [
+                def(TinOperation::AddPoints(support)),
+                def(line(vec![v(-3.0, 0.0, 0.0), v(3.0, 0.0, 0.0)])),
+                def(line(vec![v(-3.0, 0.00025, 1.0), v(3.0, 0.00025, 1.0)])),
+                def(TinOperation::AddPoints(vec![v(0.0, y, 0.3)])),
+            ];
+            let (tin, hidden) = build(&defs).unwrap();
+            let at = |x: f64, y: f64| tin.vertices.iter().position(|p| p.x == x && p.y == y).unwrap();
+            let edge = |a: usize, b: usize| tin.triangles.iter().zip(&hidden).any(|(t, h)| !h && t.contains(&a) && t.contains(&b));
+            assert_eq!((edge(at(-3.0, 0.0), at(3.0, 0.0)), edge(at(-3.0, 0.00025), at(3.0, 0.00025))), kept, "{y}");
+        }
+    }
+
+    #[test]
+    fn weeding_matches_the_measured_thresholds() {
+        let v = |x, y| Vector3::new(x, y, 10.0);
+        let line = [v(3.0, 5.0), v(3.2, 5.002), v(8.0, 5.0), v(8.0, 8.0)];
+        // (distance, angle, vertices kept), from acadrust#895.
+        for (distance, angle, kept) in [
+            (0.0, 0.0, 4),
+            (5.0, 0.26, 4),
+            (4.99, 15.0, 4),
+            (5.0, 15.0, 4),
+            (5.01, 15.0, 3),
+            (6.0, 15.0, 3),
+            (100.0, 0.01, 4),
+            (100.0, 0.6, 3),
+            (100.0, 89.9, 2),
+            (100.0, 90.0, 2),
+            (0.0, 90.0, 4),
+        ] {
+            assert_eq!(weed(&line, distance, angle).len(), kept, "{distance} {angle}");
+        }
+    }
+
+    #[test]
+    fn zero_angle_weeding_drops_only_redundant_3d_stations() {
+        let v = Vector3::new;
+        let def = |operation| TinDefinition {
+            operation, id: [0; 16], texts: Vec::new(), sources: Vec::new(),
+        };
+        let support = vec![
+            v(-3.0, -3.0, 10.0),
+            v(15.0, -3.0, 10.0),
+            v(15.0, 3.0, 10.0),
+            v(-3.0, 3.0, 10.0),
+        ];
+        for (name, b, c, d, preserves_b) in [
+            ("flat", v(1.0, 0.0, 10.0), v(2.0, 0.0, 10.0), v(12.0, 0.0, 10.0), false),
+            ("slope", v(1.0, 0.0, 10.1), v(2.0, 0.0, 10.2), v(12.0, 0.0, 11.2), false),
+            ("elevation kink", v(1.0, 0.0, 10.5), v(2.0, 0.0, 10.0), v(12.0, 0.0, 10.0), true),
+            ("plan bend", v(1.0, 0.000001, 10.0), v(2.0, 0.0, 10.0), v(12.0, 0.0, 10.0), true),
+        ] {
+            for distance in [0.0, 5.0] {
+                let line = TinLines {
+                    objects: 0,
+                    polylines: vec![vec![v(0.0, 0.0, 10.0), b, c, d]],
+                    mid_ordinate: 0.1,
+                    maximum_distance: 0.0,
+                    weeding_distance: distance,
+                    weeding_angle: 0.0,
+                };
+                let defs = [
+                    def(TinOperation::AddPoints(support.clone())),
+                    def(TinOperation::Breaklines(TinBreaklineType::Standard, line)),
+                ];
+                let (tin, hidden) = build(&defs).unwrap();
+                let visible = tin.triangles.iter().zip(&hidden).filter(|(_, h)| !**h);
+                let has_b = visible
+                    .clone()
+                    .flat_map(|(triangle, _)| *triangle)
+                    .any(|index| tin.vertices[index] == b);
+                let expected = distance == 0.0 || preserves_b;
+                assert_eq!(has_b, expected, "{name}, weeding distance {distance}");
+                assert_eq!(visible.count(), if expected { 10 } else { 8 }, "{name}, weeding distance {distance}");
+            }
+        }
+    }
+
+    #[test]
+    fn zero_angle_weeding_handles_survey_coordinate_roundoff() {
+        let (sin, cos) = 0.41_f64.sin_cos();
+        let world = |x, y, z| {
+            Vector3::new(500_000.0 + cos * x - sin * y, 1_500_000.0 + sin * x + cos * y, z)
+        };
+        for (name, y, elevations, kept) in [
+            ("flat", 0.0, [10.0, 10.0, 10.0], false),
+            ("sloped", 0.0, [10.1, 10.2, 11.2], false),
+            ("elevation kink", 0.0, [10.5, 10.0, 10.0], true),
+            ("plan bend", 0.000001, [10.0, 10.0, 10.0], true),
+        ] {
+            let b = world(1.0, y, elevations[0]);
+            let line = [
+                world(0.0, 0.0, 10.0), b, world(2.0, 0.0, elevations[1]), world(12.0, 0.0, elevations[2]),
+            ];
+            assert_eq!(weed(&line, 5.0, 0.0).contains(&b), kept, "{name}");
+        }
+    }
+
+    #[test]
+    fn breakline_crossing_a_fixed_edge_keeps_the_existing_mesh() {
+        let triangles = vec![[0, 1, 2], [1, 3, 2], [1, 4, 3]];
+        let fixed = HashSet::from([(1, 3)]);
+        let hidden = vec![false, true, false];
+        for (a, b) in [(0, 4), (4, 0)] {
+            let mut mesh = Mesh {
+                hidden: hidden.clone(),
+                fixed: fixed.clone(),
+                ..Mesh::new(vec![
+                    Vector3::new(0.0, 0.0, 0.0),
+                    Vector3::new(1.0, -1.0, 0.0),
+                    Vector3::new(1.0, 1.0, 1.0),
+                    Vector3::new(2.0, 0.5, 0.0),
+                    Vector3::new(3.0, 0.0, 0.0),
+                ], triangles.clone())
+            };
+
+            mesh.force(a, b);
+
+            assert_eq!(mesh.triangles, triangles);
+            assert_eq!(mesh.hidden, hidden);
+            assert_eq!(mesh.fixed, fixed);
+        }
+    }
+
+    #[test]
+    fn drape_advances_past_a_crossing_that_rounds_to_its_start() {
+        let offset = 1.0e9_f64;
+        let start = Vector3::new(offset, offset, 0.0);
+        let end = Vector3::new(offset + 1000.0, offset, 0.0);
+        let lower = Vector3::new(offset - 1.0, offset - 1.0, 0.0);
+        let upper = Vector3::new(
+            f64::from_bits((offset + 1.0).to_bits() + 1),
+            offset + 1.0,
+            0.0,
+        );
+        let mut mesh = Mesh {
+            hidden: vec![false; 2],
+            fixed: HashSet::new(),
+            ..Mesh::new(vec![
+                lower,
+                upper,
+                Vector3::new(offset - 100.0, offset, 0.0),
+                Vector3::new(offset + 2000.0, offset, 0.0),
+            ], vec![[0, 1, 2], [1, 0, 3]])
+        };
+
+        mesh.drape(&[start, end], false);
+
+        assert!(mesh.vertex_at(start).is_some());
+        assert!(mesh.vertex_at(end).is_some());
+    }
+}

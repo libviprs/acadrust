@@ -524,18 +524,24 @@ impl fmt::Display for SatToken {
                         if index != 0 {
                             write!(f, " ")?;
                         }
-                        write!(f, "{}", value)?;
+                        write!(f, "{}", super::writer::format_float(*value))?;
                     }
                     Ok(())
+                } else if let Some(value) = self.as_float().filter(|_| matches!(*tag, 0x05 | 0x06))
+                {
+                    // The ACIS number form, as `SatWriter` writes `SatToken::Float`.
+                    write!(f, "{}", super::writer::format_float(value))
                 } else if let Some(value) = self.as_integer() {
-                    write!(f, "{}", value)
-                } else if let Some(value) = self.as_float() {
                     write!(f, "{}", value)
                 } else if let Some(value) =
                     sab_string_bytes(*tag, data).and_then(|bytes| std::str::from_utf8(bytes).ok())
                 {
                     if matches!(*tag, 0x0D | 0x0E) {
                         write!(f, "{}", value)
+                    } else if *tag == 0x12 {
+                        // An ASM literal string is the record's own fields
+                        // (a `transform` body), not a counted string.
+                        write!(f, "{}", value.trim_end())
                     } else {
                         write!(f, "@{} {}", value.len(), value)
                     }
@@ -1186,7 +1192,16 @@ impl<'a> SatCoedge<'a> {
 
 /// Accessor for an `edge` entity record.
 ///
-/// Edge record layout: `edge $<attrib> $<start_vertex> $<end_vertex> $<coedge> $<curve> <sense>`
+/// Edge record layout:
+///
+/// * ACIS 6.0 and later: `edge $<attrib> $<start_vertex> <start_param>
+///   $<end_vertex> <end_param> $<coedge> $<curve> <sense> ...`
+/// * ACIS 4.00: `edge $<attrib> $<start_vertex> $<end_vertex> $<coedge>
+///   $<curve> <sense>`, with no parameter range.
+///
+/// The layout is read from the record itself (a pointer where the start
+/// parameter would be), because some data carries one version's header and
+/// the other's records.
 #[derive(Debug, Clone)]
 pub struct SatEdge<'a> {
     record: &'a SatRecord,
@@ -1202,39 +1217,73 @@ impl<'a> SatEdge<'a> {
         }
     }
 
+    /// True for the ACIS 4.00 layout, which has no parameter range.
+    fn without_parameters(&self) -> bool {
+        self.record.token_pointer(2).is_some()
+    }
+
+    /// Token position of a field that sits `modern` places in, or two places
+    /// earlier in the ACIS 4.00 layout.
+    fn slot(&self, modern: usize) -> usize {
+        if self.without_parameters() {
+            modern - 2
+        } else {
+            modern
+        }
+    }
+
     /// Pointer to the start vertex.
     pub fn start_vertex(&self) -> SatPointer {
         self.record.token_pointer(1).unwrap_or(SatPointer::NULL)
     }
 
-    /// Start parameter along the curve.
+    /// Start parameter along the curve, or 0 for an ACIS 4.00 edge; see
+    /// [`parameters`](Self::parameters).
     pub fn start_param(&self) -> f64 {
-        self.record.token_float(2).unwrap_or(0.0)
+        self.parameters().map_or(0.0, |(start, _)| start)
     }
 
     /// Pointer to the end vertex.
     pub fn end_vertex(&self) -> SatPointer {
-        self.record.token_pointer(3).unwrap_or(SatPointer::NULL)
+        let slot = if self.without_parameters() { 2 } else { 3 };
+        self.record.token_pointer(slot).unwrap_or(SatPointer::NULL)
     }
 
-    /// End parameter along the curve.
+    /// End parameter along the curve, or 0 for an ACIS 4.00 edge; see
+    /// [`parameters`](Self::parameters).
     pub fn end_param(&self) -> f64 {
-        self.record.token_float(4).unwrap_or(0.0)
+        self.parameters().map_or(0.0, |(_, end)| end)
+    }
+
+    /// Start and end parameters along the curve. `None` for an ACIS 4.00
+    /// edge, which stores no range: it runs between its vertices.
+    pub fn parameters(&self) -> Option<(f64, f64)> {
+        if self.without_parameters() {
+            return None;
+        }
+        Some((
+            self.record.token_float(2).unwrap_or(0.0),
+            self.record.token_float(4).unwrap_or(0.0),
+        ))
     }
 
     /// Pointer to the first coedge using this edge.
     pub fn coedge(&self) -> SatPointer {
-        self.record.token_pointer(5).unwrap_or(SatPointer::NULL)
+        self.record
+            .token_pointer(self.slot(5))
+            .unwrap_or(SatPointer::NULL)
     }
 
     /// Pointer to the curve geometry.
     pub fn curve(&self) -> SatPointer {
-        self.record.token_pointer(6).unwrap_or(SatPointer::NULL)
+        self.record
+            .token_pointer(self.slot(6))
+            .unwrap_or(SatPointer::NULL)
     }
 
     /// Edge sense.
     pub fn sense(&self) -> Sense {
-        self.record.token_sense(7)
+        self.record.token_sense(self.slot(7))
     }
 }
 
@@ -1415,6 +1464,13 @@ impl<'a> SatIntCurve<'a> {
         }
     }
 
+    /// Sense of the curve against its B-spline (the token after the history
+    /// pointer, `forward` or `reversed`). A `reversed` intcurve runs against
+    /// its spline: curve parameter t is spline parameter −t.
+    pub fn sense(&self) -> Sense {
+        self.record.token_sense(1)
+    }
+
     /// Parse the embedded spline block into homogeneous control points.
     pub fn bspline(&self) -> Option<(usize, Vec<f64>, Vec<[f64; 4]>)> {
         decode_bspline_curve(&self.record.tokens)
@@ -1549,6 +1605,34 @@ impl<'a> SatIntCurve<'a> {
     }
 }
 
+/// The highest spline degree a record may give; ACIS splines stay far
+/// below it.
+const MAX_SPLINE_DEGREE: usize = 64;
+
+/// A spline degree as read: refused when negative or above
+/// [`MAX_SPLINE_DEGREE`].
+fn spline_degree(token: &SatToken) -> Option<usize> {
+    usize::try_from(token.as_integer()?).ok().filter(|d| *d <= MAX_SPLINE_DEGREE)
+}
+
+/// `count` knots of a degree-`degree` spline from `position` on, each a
+/// value and its multiplicity: refused when the count exceeds the tokens
+/// left or a multiplicity exceeds `degree + 1`, so a damaged record cannot
+/// ask for unbounded memory. `position` ends after the last knot.
+fn read_knots(tokens: &[SatToken], position: &mut usize, count: i64, degree: usize) -> Option<Vec<f64>> {
+    let count = usize::try_from(count).ok()?;
+    (count <= tokens.len().saturating_sub(*position) / 2).then_some(())?;
+    let mut knots = Vec::new();
+    for _ in 0..count {
+        let value = tokens.get(*position)?.as_float()?;
+        let multiplicity = usize::try_from(tokens.get(*position + 1)?.as_integer()?).ok()?;
+        (multiplicity <= degree + 1).then_some(())?;
+        knots.extend(std::iter::repeat(value).take(multiplicity));
+        *position += 2;
+    }
+    Some(knots)
+}
+
 fn decode_bspline_curve(t: &[SatToken]) -> Option<(usize, Vec<f64>, Vec<[f64; 4]>)> {
     // An intcurve saves its spline ahead of its support surfaces and their
     // pcurves. One saved without it (only a knot summary) would otherwise
@@ -1561,19 +1645,10 @@ fn decode_bspline_curve(t: &[SatToken]) -> Option<(usize, Vec<f64>, Vec<[f64; 4]
         return None;
     }
     let rational = t.get(ni)?.as_ident() == Some("nurbs");
-    let degree = t.get(ni + 1)?.as_integer()? as usize;
+    let degree = spline_degree(t.get(ni + 1)?)?;
     // t[ni + 2] is the curve form/closure flag.
-    let n_knots = t.get(ni + 3)?.as_integer()? as usize;
-    let mut knots: Vec<f64> = Vec::new();
     let mut i = ni + 4;
-    for _ in 0..n_knots {
-        let k = t.get(i)?.as_float()?;
-        let mult = t.get(i + 1)?.as_integer()?.max(0) as usize;
-        for _ in 0..mult {
-            knots.push(k);
-        }
-        i += 2;
-    }
+    let mut knots = read_knots(t, &mut i, t.get(ni + 3)?.as_integer()?, degree)?;
     if knots.len() < 2 {
         return None;
     }
@@ -1639,18 +1714,9 @@ impl<'a> SatPCurve<'a> {
 
     fn bspline_at(tokens: &[SatToken], start: usize) -> Option<(usize, Vec<f64>, Vec<[f64; 4]>)> {
         let rational = tokens.get(start)?.as_ident() == Some("nurbs");
-        let degree = tokens.get(start + 1)?.as_integer()?.max(0) as usize;
-        let knot_count = tokens.get(start + 3)?.as_integer()?.max(0) as usize;
+        let degree = spline_degree(tokens.get(start + 1)?)?;
         let mut position = start + 4;
-        let mut knots = Vec::new();
-        for _ in 0..knot_count {
-            let value = tokens.get(position)?.as_float()?;
-            let multiplicity = tokens.get(position + 1)?.as_integer()?.max(0) as usize;
-            for _ in 0..multiplicity {
-                knots.push(value);
-            }
-            position += 2;
-        }
+        let mut knots = read_knots(tokens, &mut position, tokens.get(start + 3)?.as_integer()?, degree)?;
         if knots.len() < 2 {
             return None;
         }
@@ -1961,6 +2027,46 @@ impl<'a> SatSplineSurface<'a> {
     /// Decode the final `nubs`/`nurbs` block into a complete control net.
     pub fn bspline(&self, document: &SatDocument) -> Option<SatBSplineSurface> {
         decode_spline_definition(document, self.definition_tokens(document)?)
+    }
+
+    /// A surface of revolution (`rot_spl_sur`, `rotsur`): its profile as a
+    /// B-spline (degree, knots, homogeneous control points), the axis root
+    /// point, and the axis direction. Such definitions often save no fitted
+    /// spline (`nullbs`), so [`bspline`](Self::bspline) cannot read them.
+    pub fn revolution_in(
+        &self,
+        document: &SatDocument,
+    ) -> Option<((usize, Vec<f64>, Vec<[f64; 4]>), [f64; 3], [f64; 3])> {
+        let tokens = scalar_tokens(self.definition_tokens(document)?);
+        let name = tokens
+            .iter()
+            .position(|t| matches!(t.as_ident(), Some("rot_spl_sur" | "rotsur")))?;
+        let open = (name..tokens.len()).find(|&i| tokens[i].as_ident() == Some("{"))?;
+        let close = block_close(&tokens, open)?;
+        let profile = scalar_tokens(subtype_definition(document, &tokens, open)?);
+        let curve = decode_bspline_curve(&profile)?;
+        // The axis follows the profile block, after the profile's interval
+        // when one is saved (`I` unset, or `F` and a bound, per end).
+        let mut index = close + 1;
+        for _ in 0..2 {
+            match tokens.get(index).and_then(SatToken::as_ident) {
+                Some("I") => index += 1,
+                Some("F") => index += 2,
+                _ => break,
+            }
+        }
+        let read3 = |i: usize| -> Option<[f64; 3]> {
+            Some([
+                tokens.get(i)?.as_float()?,
+                tokens.get(i + 1)?.as_float()?,
+                tokens.get(i + 2)?.as_float()?,
+            ])
+        };
+        let root = read3(index)?;
+        let axis = read3(index + 3)?;
+        let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        (root.iter().all(|v| v.is_finite()) && length.is_finite() && length > 1e-12)
+            .then_some((curve, root, axis))
     }
 
     pub fn offset_in(&self, document: &SatDocument) -> Option<(SatBSplineSurface, f64)> {
@@ -2461,8 +2567,8 @@ fn decode_bspline_surface(tokens: &[SatToken]) -> Option<SatBSplineSurface> {
         .iter()
         .rposition(|token| matches!(token.as_ident(), Some("nubs" | "nurbs")))?;
     let rational = tokens.get(start)?.as_ident() == Some("nurbs");
-    let degree_u = usize::try_from(tokens.get(start + 1)?.as_integer()?).ok()?;
-    let degree_v = usize::try_from(tokens.get(start + 2)?.as_integer()?).ok()?;
+    let degree_u = spline_degree(tokens.get(start + 1)?)?;
+    let degree_v = spline_degree(tokens.get(start + 2)?)?;
 
     let string_at = |index: usize| {
         tokens
@@ -2483,24 +2589,11 @@ fn decode_bspline_surface(tokens: &[SatToken]) -> Option<SatBSplineSurface> {
     let v_closure = string_at(form_start + 1);
     let u_singularity = string_at(form_start + 2);
     let v_singularity = string_at(form_start + 3);
-    let u_knot_count = usize::try_from(tokens.get(form_start + 4)?.as_integer()?).ok()?;
-    let v_knot_count = usize::try_from(tokens.get(form_start + 5)?.as_integer()?).ok()?;
+    let u_knot_count = tokens.get(form_start + 4)?.as_integer()?;
+    let v_knot_count = tokens.get(form_start + 5)?.as_integer()?;
     let mut position = form_start + 6;
-
-    let mut u_knots = Vec::new();
-    for _ in 0..u_knot_count {
-        let value = tokens.get(position)?.as_float()?;
-        let multiplicity = usize::try_from(tokens.get(position + 1)?.as_integer()?).ok()?;
-        u_knots.extend(std::iter::repeat(value).take(multiplicity));
-        position += 2;
-    }
-    let mut v_knots = Vec::new();
-    for _ in 0..v_knot_count {
-        let value = tokens.get(position)?.as_float()?;
-        let multiplicity = usize::try_from(tokens.get(position + 1)?.as_integer()?).ok()?;
-        v_knots.extend(std::iter::repeat(value).take(multiplicity));
-        position += 2;
-    }
+    let mut u_knots = read_knots(tokens, &mut position, u_knot_count, degree_u)?;
+    let mut v_knots = read_knots(tokens, &mut position, v_knot_count, degree_v)?;
     if u_knots.len() < 2 || v_knots.len() < 2 {
         return None;
     }
@@ -4298,5 +4391,46 @@ mod serde_tests {
             );
             assert_eq!(serde_json::from_value::<SatToken>(json).unwrap(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod spline_knot_limit_tests {
+    use super::*;
+
+    /// Tokens of a record text: integers, floats (with a '.'), identifiers.
+    fn tokens(text: &str) -> Vec<SatToken> {
+        text.split_whitespace()
+            .map(|t| {
+                if let Ok(i) = t.parse::<i64>() {
+                    SatToken::Integer(i)
+                } else if let Ok(f) = t.parse::<f64>() {
+                    SatToken::Float(f)
+                } else {
+                    SatToken::Ident(t.to_string())
+                }
+            })
+            .collect()
+    }
+
+    /// A degree-1 line from (5, 0, 0) to (5, 0, 8): knots 0 and 1, `first`
+    /// the multiplicity of the first one.
+    fn line(degree: i64, first: i64) -> Vec<SatToken> {
+        tokens(&format!("exactcur full nubs {degree} open 2 0 {first} 1 1 5 0 0 5 0 8 0 null_surface"))
+    }
+
+    #[test]
+    fn a_knot_repeats_at_most_degree_plus_one_times() {
+        assert!(decode_bspline_curve(&line(1, 1)).is_some());
+        assert_eq!(decode_bspline_curve(&line(1, 3)), None);
+        assert_eq!(decode_bspline_curve(&line(1, 4_000_000_000)), None);
+        let t = line(1, 3);
+        assert_eq!(SatPCurve::bspline_at(&t, 2), None);
+    }
+
+    #[test]
+    fn a_negative_degree_is_refused() {
+        assert_eq!(decode_bspline_curve(&line(-1, 1)), None);
+        assert_eq!(SatPCurve::bspline_at(&line(-1, 1), 2), None);
     }
 }

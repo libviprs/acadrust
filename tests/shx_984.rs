@@ -1,4 +1,4 @@
-//! Compiled SHX reader (acadrust#78). Every file here is built by the encoder below from the
+//! Compiled SHX reader (#984). Every file here is built by the encoder below from the
 //! published description of the format; no Autodesk font is used or shipped.
 use acadrust::shx::{ShxErrorReason as R, ShxFont, ShxKind, MAX_FILE_BYTES};
 use std::f64::consts::{FRAC_PI_2, PI};

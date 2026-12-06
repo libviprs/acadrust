@@ -1,5 +1,5 @@
 //! Proxy graphics: the records acadrust did not type before, the caps, and one accessor for every
-//! entity class (acadrust#77). All metafile bytes are built in the test.
+//! entity class (#983). All metafile bytes are built in the test.
 use acadrust::{
     CheckedProxyGraphicRecord as Rec, CheckedProxyGraphics, EntityType, ProxyGraphicCommand as Cmd,
     ProxyGraphicErrorReason as Why, ProxyLwPolyline, Vector3,
