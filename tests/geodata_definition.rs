@@ -52,7 +52,7 @@ fn document_with(definition: &str) -> CadDocument {
     geo.coordinate_type = 2;
     geo.design_point = Vector3::new(155_000.0, 463_000.0, 0.0);
     geo.coordinate_system_definition = definition.to_string();
-    doc.objects.insert(handle, ObjectType::GeoData(geo));
+    doc.objects.insert(handle, ObjectType::GeoData(Box::new(geo)));
     if let Some(ObjectType::Dictionary(d)) = doc.objects.get_mut(&dict) {
         d.add_entry(GEO_KEY, handle);
     }
@@ -269,5 +269,40 @@ fn a_caret_at_a_chunk_boundary_survives_the_codecs_own_round_trip() {
             definition,
             "caret then {next:?}"
         );
+    }
+}
+
+/// #633: a class-version-1 record carries raw 64-bit words after the
+/// projection radius; a DWG save writes them back. #681: without civil data
+/// the record ends after its two flags.
+#[test]
+fn a_version_1_trailing_payload_survives_dwg() {
+    let words = vec![0x03f9_d08b_77fe_68d1, 0xb056_205a_c6ab_8251];
+    for (version, civil) in [
+        (DxfVersion::AC1015, true),
+        (DxfVersion::AC1021, true),
+        (DxfVersion::AC1032, true),
+        (DxfVersion::AC1021, false),
+    ] {
+        let mut doc = document_with("");
+        doc.version = version;
+        for o in doc.objects.values_mut() {
+            if let ObjectType::GeoData(g) = o {
+                g.version = 1;
+                g.civil_data_present = civil;
+                g.civil_trailing_words = words.clone();
+            }
+        }
+        let words = if civil { words.clone() } else { Vec::new() };
+        let back = read_dwg(DwgWriter::write_to_vec(&doc).expect("write DWG"));
+        let geo = back
+            .objects
+            .values()
+            .find_map(|o| match o {
+                ObjectType::GeoData(g) => Some(g.clone()),
+                _ => None,
+            })
+            .expect("a GEODATA");
+        assert_eq!((geo.version, &geo.civil_trailing_words), (1, &words), "{version:?}");
     }
 }

@@ -780,7 +780,9 @@ fn clean_dict_key(name: String) -> String {
 pub fn read_dictionary(reader: &mut DwgMergedReader, version: DwgVersion) -> DictionaryData {
     let num_entries = safe_count(reader.read_bit_long(), reader);
 
-    let mut duplicate_cloning = 0i16;
+    // R13/R14 records have no cloning flag: such a dictionary takes the
+    // default, keep existing (1), as `Dictionary::new()` gives it.
+    let mut duplicate_cloning = 1i16;
     let mut hard_owner = false;
     if reader.dxf_version() == DxfVersion::AC1014 {
         hard_owner = reader.read_byte() != 0;
@@ -1306,8 +1308,9 @@ pub fn read_multileader_style(
         "read_multileader_style.block_content_connection",
     );
     let scale_factor = reader.read_bit_double();
-    let property_changed = reader.read_bit();
+    // B is_annotative (DXF 296) comes before B property_changed (DXF 295).
     let is_annotative = reader.read_bit();
+    let property_changed = reader.read_bit();
     let break_gap_size = reader.read_bit_double();
 
     let mut text_attachment_direction = 0i16;
@@ -1754,9 +1757,9 @@ pub struct GeoDataData {
     pub civil_unknown_flag1: bool,
     pub civil_zero_point1: Vector2,
     pub civil_zero_point2: Vector2,
-    pub civil_unknown_flag2: bool,
     pub civil_north_angle_degrees: f64,
     pub civil_north_angle_radians: f64,
+    pub civil_trailing_words: Vec<u64>,
 }
 
 /// Read the AcDbGeoData object body (after common non-entity data).
@@ -1839,6 +1842,10 @@ pub fn read_geodata(reader: &mut DwgMergedReader) -> GeoDataData {
     if d.version == 1 {
         d.civil_data_present = reader.read_bit();
         d.civil_obsolete_flag = reader.read_bit();
+        // Without civil data the record ends here (#681).
+        if !d.civil_data_present {
+            return d;
+        }
         d.civil_reference_point1 = reader.read_2raw_double();
         d.civil_reference_point2 = reader.read_2raw_double();
         d.civil_unknown1 = reader.read_bit_long();
@@ -1846,7 +1853,6 @@ pub fn read_geodata(reader: &mut DwgMergedReader) -> GeoDataData {
         d.civil_unknown_flag1 = reader.read_bit();
         d.civil_zero_point1 = reader.read_2raw_double();
         d.civil_zero_point2 = reader.read_2raw_double();
-        d.civil_unknown_flag2 = reader.read_bit();
         d.civil_north_angle_degrees = reader.read_bit_double();
         d.civil_north_angle_radians = reader.read_bit_double();
         d.scale_estimation_method = reader.read_bit_long();
@@ -1854,6 +1860,11 @@ pub fn read_geodata(reader: &mut DwgMergedReader) -> GeoDataData {
         d.sea_level_correction = reader.read_bit();
         d.sea_level_elevation = reader.read_bit_double();
         d.coordinate_projection_radius = reader.read_bit_double();
+        // A payload of raw 64-bit words follows in some records; the rest
+        // (under 64 bits) is the byte padding.
+        while reader.main_remaining_bits() >= 64 {
+            d.civil_trailing_words.push(reader.read_raw_double().to_bits());
+        }
     }
     d
 }

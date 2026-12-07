@@ -39,87 +39,45 @@ impl crate::entities::Ole2Frame {
     }
 }
 
-/// Why a compound file could not be read. Every limit is derived from the
-/// blob length, so a hostile blob gets one of these and never a huge
-/// allocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum OleError {
-    /// The bytes are not a compound file (too short, bad sector shift, no FAT).
-    #[error("not a compound file")]
-    NotCompoundFile,
-    /// A header count (FAT sectors, DIFAT sectors, mini-FAT sectors) is larger
-    /// than the number of sectors the blob can hold.
-    #[error("a compound file header count is larger than the blob can hold")]
-    CountExceedsBlob,
-    /// The DIFAT chain visits a sector twice.
-    #[error("the compound file DIFAT chain loops")]
-    DifatLoop,
-    /// The DIFAT lists the same FAT sector more than once.
-    #[error("the compound file lists a FAT sector twice")]
-    FatSectorRepeated,
-    /// A directory, FAT, mini-FAT or stream chain visits a sector twice.
-    #[error("a compound file sector chain loops")]
-    ChainLoop,
-    /// A stream declares more bytes than the whole blob holds.
-    #[error("a compound file stream declares more bytes than the blob holds")]
-    SizeExceedsData,
-}
-
-/// Like [`extract_presentation`], but a malformed or hostile compound file is
-/// an error instead of a silent fallback. A blob with no compound file at all
-/// still gets the legacy scan for a bare BMP.
-pub fn try_extract_presentation(data: &[u8]) -> Result<Option<OlePresentation>, OleError> {
-    let cfb = match find_cfb(data).map(Cfb::parse) {
-        Some(Ok(cfb)) => Some(cfb),
-        Some(Err(OleError::NotCompoundFile)) | None => None,
-        Some(Err(e)) => return Err(e),
-    };
-    if let Some(cfb) = cfb {
-        // Native raster first: it's the full-quality object; the
-        // presentation stream is only a preview of it.
-        for name in ["\u{1}Ole10Native", "CONTENTS", "Package"] {
-            if let Some(stream) = cfb.stream(name)? {
-                let body = native_body(name, &stream);
-                if is_raster(body) {
-                    return Ok(Some(OlePresentation::Raster(body.to_vec())));
-                }
-            }
-        }
-        // Cached presentation streams.
-        for name in ["\u{2}OlePres000", "\u{2}OlePres001", "\u{2}OlePres002"] {
-            if let Some(stream) = cfb.stream(name)? {
-                if let Some(p) = decode_olepres(&stream) {
-                    return Ok(Some(p));
-                }
-            }
-        }
-        // Native metafile content (static metafile objects).
-        for name in ["CONTENTS", "\u{1}Ole10Native"] {
-            if let Some(stream) = cfb.stream(name)? {
-                if let Some(p) = classify_metafile(native_body(name, &stream)) {
-                    return Ok(Some(p));
-                }
+/// Extract the picture from a raw OLE2FRAME data blob (frame header + CFB).
+/// `None` when the data does not have the saved frame layout.
+pub fn extract_presentation(data: &[u8]) -> Option<OlePresentation> {
+    let cfb = Cfb::parse(compound_file(data)?)?;
+    // Native raster first — it's the full-quality object; the
+    // presentation stream is only a preview of it.
+    for name in ["\u{1}Ole10Native", "CONTENTS", "Package"] {
+        if let Some(stream) = cfb.stream(name) {
+            let body = native_body(name, &stream);
+            if is_raster(body) {
+                return Some(OlePresentation::Raster(body.to_vec()));
             }
         }
     }
-    // Legacy fallback: scan the raw blob for a self-consistent BMP file.
-    // Catches R14-era blobs that store the DIB outside a compound file.
-    Ok(scan_bmp(data).map(OlePresentation::Raster))
-}
-
-/// Extract the picture from a raw OLE2FRAME data blob (frame header + CFB).
-/// A hostile compound file gives the bare-BMP scan's answer, never a huge
-/// allocation; use [`try_extract_presentation`] to see why it was refused.
-pub fn extract_presentation(data: &[u8]) -> Option<OlePresentation> {
-    try_extract_presentation(data).unwrap_or_else(|_| scan_bmp(data).map(OlePresentation::Raster))
+    // Cached presentation streams.
+    for name in ["\u{2}OlePres000", "\u{2}OlePres001", "\u{2}OlePres002"] {
+        if let Some(stream) = cfb.stream(name) {
+            if let Some(p) = decode_olepres(&stream) {
+                return Some(p);
+            }
+        }
+    }
+    // Native metafile content (static metafile objects).
+    for name in ["CONTENTS", "\u{1}Ole10Native"] {
+        if let Some(stream) = cfb.stream(name) {
+            if let Some(p) = classify_metafile(native_body(name, &stream)) {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// The object's user type ("Adobe Photoshop Image", "Paintbrush Picture"),
 /// read from the `\x01CompObj` stream of a raw OLE2FRAME data blob: the
 /// first length-prefixed ANSI string after the 28-byte stream header.
 pub fn ole_user_type(data: &[u8]) -> Option<String> {
-    let cfb = find_cfb(data).and_then(|b| Cfb::parse(b).ok())?;
-    let stream = cfb.stream("\u{1}CompObj").ok()??;
+    let cfb = Cfb::parse(compound_file(data)?)?;
+    let stream = cfb.stream("\u{1}CompObj")?;
     let len = u32::from_le_bytes(stream.get(28..32)?.try_into().ok()?) as usize;
     let text = stream.get(32..32 + len)?;
     let text = text.split(|b| *b == 0).next().unwrap_or_default();
@@ -135,12 +93,10 @@ fn native_body<'a>(name: &str, stream: &'a [u8]) -> &'a [u8] {
     }
 }
 
-/// Locate the CFB signature within the blob (it sits after the OLE frame
-/// header, whose exact size varies by writer).
-fn find_cfb(data: &[u8]) -> Option<&[u8]> {
-    const MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
-    let pos = data.windows(8).take(4096).position(|w| w == MAGIC)?;
-    Some(&data[pos..])
+/// The compound file of OLE2FRAME data, read from its frame header
+/// ([`crate::entities::OleFrameEnvelope`]).
+fn compound_file(data: &[u8]) -> Option<&[u8]> {
+    crate::entities::ole2frame::frame_parts(data).map(|(_, _, _, compound)| compound)
 }
 
 /// Does the body start like a self-contained raster file?
@@ -260,36 +216,6 @@ fn decode_olepres(d: &[u8]) -> Option<OlePresentation> {
     }
 }
 
-/// Scan a blob for a plausible embedded BMP file and return its bytes.
-fn scan_bmp(data: &[u8]) -> Option<Vec<u8>> {
-    let mut i = 0usize;
-    while i + 54 <= data.len() {
-        if &data[i..i + 2] != b"BM" {
-            i += 1;
-            continue;
-        }
-        let file_size = u32::from_le_bytes(data[i + 2..i + 6].try_into().unwrap()) as usize;
-        let dib_size = u32::from_le_bytes(data[i + 14..i + 18].try_into().unwrap());
-        // A plausible BITMAPFILEHEADER points at a known DIB-header size and
-        // a sane pixel-data offset within the remaining bytes.
-        let px_off = u32::from_le_bytes(data[i + 10..i + 14].try_into().unwrap()) as usize;
-        if matches!(dib_size, 12 | 40 | 52 | 56 | 64 | 108 | 124)
-            && px_off >= 26
-            && px_off < data.len() - i
-            && file_size >= 54
-        {
-            let end = if i + file_size <= data.len() {
-                i + file_size
-            } else {
-                data.len()
-            };
-            return Some(data[i..end].to_vec());
-        }
-        i += 1;
-    }
-    None
-}
-
 // ── WMFC → EMF reassembly ───────────────────────────────────────────────────
 
 /// Iterate WMF records as `(function, params)` slices. `off` must point at
@@ -369,11 +295,6 @@ fn extract_embedded_emf(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 // ── Compound file (CFB) reader ──────────────────────────────────────────────
-//
-// Every count and chain is bounded by the blob length: a header count larger
-// than the blob can hold is refused, a sector chain may not visit a sector
-// twice, a stream never reserves more than the blob holds, and a stream chain
-// stops once it has the declared number of bytes.
 
 const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
 const FREE_SECT: u32 = 0xFFFF_FFFF;
@@ -397,30 +318,25 @@ struct Cfb<'a> {
 }
 
 impl<'a> Cfb<'a> {
-    fn parse(data: &'a [u8]) -> Result<Cfb<'a>, OleError> {
+    fn parse(data: &'a [u8]) -> Option<Cfb<'a>> {
         if data.len() < 512 {
-            return Err(OleError::NotCompoundFile);
+            return None;
         }
         let u16f = |o: usize| u16::from_le_bytes(data[o..o + 2].try_into().unwrap());
         let u32f = |o: usize| u32::from_le_bytes(data[o..o + 4].try_into().unwrap());
         let sector_shift = u16f(30);
         let mini_shift = u16f(32);
         if !(7..=15).contains(&sector_shift) || mini_shift as usize >= sector_shift as usize {
-            return Err(OleError::NotCompoundFile);
+            return None;
         }
         let sector_size = 1usize << sector_shift;
         let mini_size = 1usize << mini_shift;
-        // How many sectors the blob can hold at all: no count may exceed it.
-        let total = (data.len() - 512) / sector_size;
         let dir_start = u32f(48);
         let mini_cutoff = u32f(56) as u64;
         let minifat_start = u32f(60);
         let num_minifat = u32f(64) as usize;
         let difat_start = u32f(68);
         let num_difat = u32f(72) as usize;
-        if u32f(44) as usize > total || num_minifat > total {
-            return Err(OleError::CountExceedsBlob);
-        }
 
         // DIFAT: 109 header entries plus chained DIFAT sectors.
         let mut difat: Vec<u32> = (0..109).map(|i| u32f(76 + i * 4)).collect();
@@ -428,18 +344,25 @@ impl<'a> Cfb<'a> {
             let off = 512usize.checked_add((n as usize).checked_mul(sector_size)?)?;
             // A truncated blob may cut the final sectors; treat a partial
             // sector as absent.
-            data.get(off..off.checked_add(sector_size)?)
+            data.get(off..off + sector_size)
         };
+        // Every count and chain below is bounded by the sectors the blob
+        // actually holds, so a crafted header or a looping chain cannot
+        // make the reader allocate or spin past the blob's own size.
+        let sector_count = (data.len() - 512) / sector_size;
+        if num_difat > sector_count || num_minifat > sector_count {
+            return None;
+        }
         let mut s = difat_start;
-        let mut seen_difat = std::collections::HashSet::new();
-        for _ in 0..num_difat.min(total) {
+        let mut difat_seen = vec![false; sector_count];
+        for _ in 0..num_difat {
             if s == END_OF_CHAIN || s == FREE_SECT {
                 break;
             }
-            if !seen_difat.insert(s) {
-                return Err(OleError::DifatLoop);
-            }
             let Some(sec) = sector(s) else { break };
+            if std::mem::replace(&mut difat_seen[s as usize], true) {
+                return None; // DIFAT loop
+            }
             let n = sector_size / 4;
             for i in 0..n - 1 {
                 difat.push(u32::from_le_bytes(
@@ -448,48 +371,39 @@ impl<'a> Cfb<'a> {
             }
             s = u32::from_le_bytes(sec[(n - 1) * 4..n * 4].try_into().unwrap());
         }
-        if num_difat > total {
-            return Err(OleError::CountExceedsBlob);
-        }
 
         // FAT.
         let mut fat: Vec<u32> = Vec::new();
-        let mut seen_fat = std::collections::HashSet::new();
+        let mut fat_seen = vec![false; sector_count];
         for &fs in &difat {
             if fs == END_OF_CHAIN || fs == FREE_SECT {
                 continue;
             }
-            if !seen_fat.insert(fs) {
-                return Err(OleError::FatSectorRepeated);
-            }
             let Some(sec) = sector(fs) else { continue };
+            if std::mem::replace(&mut fat_seen[fs as usize], true) {
+                return None; // a FAT sector listed twice
+            }
             for c in sec.chunks_exact(4) {
                 fat.push(u32::from_le_bytes(c.try_into().unwrap()));
             }
         }
         if fat.is_empty() {
-            return Err(OleError::NotCompoundFile);
+            return None;
         }
 
-        let chain = |start: u32| -> Result<Vec<u8>, OleError> {
+        let chain = |start: u32| -> Vec<u8> {
             let mut out = Vec::new();
-            let mut n = start;
-            let mut seen = std::collections::HashSet::new();
-            while n != END_OF_CHAIN && n != FREE_SECT && (n as usize) < fat.len() {
-                if !seen.insert(n) {
-                    return Err(OleError::ChainLoop);
-                }
+            for n in chain_ids(start, &fat) {
                 match sector(n) {
                     Some(sec) => out.extend_from_slice(sec),
                     None => break,
                 }
-                n = fat[n as usize];
             }
-            Ok(out)
+            out
         };
 
         // Directory.
-        let dirdata = chain(dir_start)?;
+        let dirdata = chain(dir_start);
         let mut dir = Vec::new();
         for e in dirdata.chunks_exact(128) {
             let name_len = u16::from_le_bytes(e[64..66].try_into().unwrap()) as usize;
@@ -510,26 +424,19 @@ impl<'a> Cfb<'a> {
 
         // Mini FAT + mini stream (the root storage's chain).
         let mut minifat: Vec<u32> = Vec::new();
-        let mut n = minifat_start;
-        let mut count = 0usize;
-        let mut seen_mini = std::collections::HashSet::new();
-        while n != END_OF_CHAIN && n != FREE_SECT && count < num_minifat.max(1) {
-            if !seen_mini.insert(n) {
-                return Err(OleError::ChainLoop);
-            }
+        for n in chain_ids(minifat_start, &fat).into_iter().take(num_minifat.max(1)) {
             let Some(sec) = sector(n) else { break };
             for c in sec.chunks_exact(4) {
                 minifat.push(u32::from_le_bytes(c.try_into().unwrap()));
             }
-            n = *fat.get(n as usize).unwrap_or(&END_OF_CHAIN);
-            count += 1;
         }
-        let ministream = match dir.iter().find(|e| e.kind == 5) {
-            Some(root) => chain(root.start)?,
-            None => Vec::new(),
-        };
+        let ministream = dir
+            .iter()
+            .find(|e| e.kind == 5)
+            .map(|root| chain(root.start))
+            .unwrap_or_default();
 
-        Ok(Cfb {
+        Some(Cfb {
             data,
             sector_size,
             mini_size,
@@ -541,64 +448,118 @@ impl<'a> Cfb<'a> {
         })
     }
 
-    /// The bytes of the named stream. A stream that declares more bytes than
-    /// the whole blob holds, or whose chain loops, is an error.
-    fn stream(&self, name: &str) -> Result<Option<Vec<u8>>, OleError> {
-        let Some(e) = self.dir.iter().find(|e| e.kind == 2 && e.name == name) else {
-            return Ok(None);
-        };
-        if e.size > self.data.len() as u64 {
-            return Err(OleError::SizeExceedsData);
-        }
+    fn stream(&self, name: &str) -> Option<Vec<u8>> {
+        let e = self.dir.iter().find(|e| e.kind == 2 && e.name == name)?;
         let size = e.size as usize;
-        if size == 0 {
-            return Ok(None);
-        }
-        let mini = e.size < self.mini_cutoff;
-        let table = if mini { &self.minifat } else { &self.fat };
-        let unit = if mini {
-            self.mini_size
-        } else {
-            self.sector_size
-        };
-        // Never reserve more than the bytes that could be read.
-        let held = if mini {
-            self.ministream.len()
-        } else {
-            self.data.len() - 512
-        };
-        let mut out = Vec::with_capacity(size.min(held));
-        let mut n = e.start;
-        let mut seen = std::collections::HashSet::new();
-        while n != END_OF_CHAIN && n != FREE_SECT && (n as usize) < table.len() && out.len() < size
-        {
-            if !seen.insert(n) {
-                return Err(OleError::ChainLoop);
+        // The declared size is only a hint: never reserve more than the
+        // blob holds.
+        let mut out = Vec::with_capacity(size.min(self.data.len()));
+        if size < self.mini_cutoff as usize {
+            for n in chain_ids(e.start, &self.minifat) {
+                let off = n as usize * self.mini_size;
+                match self.ministream.get(off..off + self.mini_size) {
+                    Some(chunk) => out.extend_from_slice(chunk),
+                    None => break,
+                }
+                if out.len() >= size {
+                    break;
+                }
             }
-            let chunk = if mini {
-                let off = n as usize * unit;
-                self.ministream.get(off..off + unit)
-            } else {
-                let off = 512 + n as usize * unit;
-                self.data.get(off..off + unit)
-            };
-            match chunk {
-                Some(c) => out.extend_from_slice(c),
-                None => break,
+        } else {
+            for n in chain_ids(e.start, &self.fat) {
+                let off = 512 + n as usize * self.sector_size;
+                match self.data.get(off..off + self.sector_size) {
+                    Some(sec) => out.extend_from_slice(sec),
+                    None => break,
+                }
+                if out.len() >= size {
+                    break;
+                }
             }
-            n = table[n as usize];
         }
         if out.is_empty() {
-            return Ok(None);
+            return None;
         }
         out.truncate(size);
-        Ok(Some(out))
+        Some(out)
     }
+}
+
+/// The sectors of the chain starting at `start` in `table`, in order. It
+/// ends at the chain's end, at an index outside the table, or where the chain
+/// comes back to a sector it already passed, so it never yields a sector twice.
+fn chain_ids(start: u32, table: &[u32]) -> Vec<u32> {
+    let mut seen = vec![false; table.len()];
+    let mut out = Vec::new();
+    let mut n = start;
+    while let Some(was) = seen.get_mut(n as usize) {
+        if std::mem::replace(was, true) {
+            break;
+        }
+        out.push(n);
+        n = table[n as usize];
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 512-byte-sector compound file: header + `sectors`, with the header
+    /// fields given as (offset, value) pairs.
+    fn cfb(fields: &[(usize, u32)], sectors: &[[u32; 128]]) -> Vec<u8> {
+        let mut d = vec![0u8; 512];
+        d[30..32].copy_from_slice(&9u16.to_le_bytes());
+        d[32..34].copy_from_slice(&6u16.to_le_bytes());
+        for i in 0..109 {
+            d[76 + i * 4..80 + i * 4].copy_from_slice(&FREE_SECT.to_le_bytes());
+        }
+        for &(o, v) in fields {
+            d[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for s in sectors {
+            for v in s {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn looping_chains_and_oversized_counts_are_bounded() {
+        // DIFAT sector 0 points at itself.
+        let mut difat = [0u32; 128];
+        difat[127] = 0;
+        assert!(Cfb::parse(&cfb(&[(68, 0), (72, 1)], &[difat])).is_none());
+        // Header counts the blob cannot hold.
+        assert!(Cfb::parse(&cfb(&[(68, END_OF_CHAIN), (72, u32::MAX)], &[[0; 128]])).is_none());
+        // FAT sector 0 listed twice.
+        let mut fat = [FREE_SECT; 128];
+        fat[0] = 0xFFFF_FFFD;
+        assert!(Cfb::parse(&cfb(&[(76, 0), (80, 0)], &[fat])).is_none());
+        // A FAT whose chains loop (1 -> 2 -> 1), with a huge minifat count and
+        // a stream declaring 4 GB: parse and read stay within the blob.
+        let mut fat = [FREE_SECT; 128];
+        fat[0] = 0xFFFF_FFFD;
+        fat[1] = 2;
+        fat[2] = 1;
+        let mut dir = [0u32; 128];
+        // Root entry (kind 5) then a stream "A" (kind 2), both on chain 1.
+        dir[16] = 2 | (5 << 16); // name length 2, kind 5
+        dir[29] = 1;
+        dir[32] = u32::from(b'A');
+        dir[32 + 16] = 4 | (2 << 16);
+        dir[32 + 29] = 1;
+        dir[32 + 30] = u32::MAX;
+        let d = cfb(
+            &[(76, 0), (48, 1), (56, 4096), (60, 1), (64, 1)],
+            &[fat, dir, [0; 128]],
+        );
+        let c = Cfb::parse(&d).unwrap();
+        assert_eq!(c.dir.len(), 2);
+        assert_eq!(c.stream("A").unwrap().len(), 1024);
+    }
 
     #[test]
     fn contents_with_enhmetaheader_prefix_yields_the_emf() {

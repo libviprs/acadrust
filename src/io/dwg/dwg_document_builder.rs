@@ -373,8 +373,38 @@ fn read_hatch_scale_context_data(
 /// Pending vertex data collected during Pass 2, keyed by owner (parent polyline) handle.
 enum PendingVertex {
     V2D(entities::Vertex2DData),
-    V3D(entities::Vertex3DData, Box<EntityCommon>),
+    V3D(entities::Vertex3DData, PendingVertexCommon),
     PfaceFace(entities::PfaceFaceData, Box<EntityCommon>),
+}
+
+/// The part of a pending vertex's entity record that its owner uses: a
+/// `Polyline3D` vertex takes only its layer, mesh and polyface vertices
+/// keep the whole record.
+enum PendingVertexCommon {
+    Layer(String),
+    Full(Box<EntityCommon>),
+}
+
+impl PendingVertexCommon {
+    fn layer(self) -> String {
+        match self {
+            PendingVertexCommon::Layer(layer) => layer,
+            PendingVertexCommon::Full(common) => common.layer,
+        }
+    }
+
+    /// The vertex's entity record. A `VERTEX_3D` owned by a mesh or
+    /// polyface (malformed file) only has its handle and layer.
+    fn into_common(self, handle: Handle) -> EntityCommon {
+        match self {
+            PendingVertexCommon::Layer(layer) => EntityCommon {
+                handle,
+                layer,
+                ..EntityCommon::new()
+            },
+            PendingVertexCommon::Full(common) => *common,
+        }
+    }
 }
 
 impl PendingVertex {
@@ -606,13 +636,16 @@ struct Pass2Chunk {
     leader_diagnostics: Vec<ReadDiagnostic>,
     /// (handle, type code, merged bytes, handle bits) — only with ACADRUST_RAW_ALL.
     raw_records: Vec<(u64, i16, Vec<u8>, i64)>,
+    /// Records that decoded into another record (vertices, SEQENDs,
+    /// attributes) or into document state rather than an entity or object.
+    consumed: usize,
 }
 
 struct RecordFailure {
     code: &'static str,
     handle: u64,
     offset: usize,
-    type_code: i16,
+    raw_type_code: i16,
     /// True when a failed auxiliary payload was retained as a validated raw record.
     recoverable: bool,
     message: String,
@@ -637,6 +670,7 @@ impl Pass2Chunk {
             failures: Vec::new(),
             leader_diagnostics: Vec::new(),
             raw_records: Vec::new(),
+            consumed: 0,
         }
     }
 }
@@ -645,6 +679,10 @@ pub struct DwgBuildOutcome {
     pub notifications: NotificationCollection,
     pub decoded_records: usize,
     pub skipped_records: usize,
+    /// Records read into another record or into document state.
+    pub consumed_records: usize,
+    /// Records of unused object types, ignored by design.
+    pub ignored_records: usize,
     pub diagnostics: Vec<ReadDiagnostic>,
 }
 
@@ -1009,8 +1047,10 @@ impl DwgDocumentBuilder {
         let mut skipped_pass1 = 0u32;
         let mut skipped_pass2 = 0u32;
         let mut decoded_pass2 = 0usize;
+        let mut consumed_records = 0usize;
         let mut diagnostics = Vec::new();
         let mut leader_diagnostics = Vec::new();
+        let mut preserved_diagnostics = Vec::new();
         let total_handles = handles.len();
         self.report_progress(55);
 
@@ -1102,7 +1142,7 @@ impl DwgDocumentBuilder {
         let mut unused_records = 0usize;
         for result in catalog_results {
             match result {
-                Ok((handle, _, _, type_code)) if is_unused_type(type_code) => {
+                Ok((handle, _, raw_type_code, type_code)) if is_unused_type(type_code) => {
                     unused_records += 1;
                     if unused_records == 1 {
                         let mut diagnostic = ReadDiagnostic::new(
@@ -1114,11 +1154,35 @@ impl DwgDocumentBuilder {
                         );
                         diagnostic.section = Some("AcDb:AcDbObjects".to_string());
                         diagnostic.record_handle = Some(handle);
-                        diagnostic.record_type = Some(type_code.to_string());
+                        diagnostic.record_type =
+                            Some(Self::record_type_name(&class_names, raw_type_code));
                         push_read_diagnostic(&mut diagnostics, diagnostic);
                     }
                 }
-                Ok(record) => record_catalog.push(record),
+                Ok(record) => {
+                    let (handle, offset, raw_type_code, _) = record;
+                    // A code below the class range that names no fixed type is
+                    // most likely a damaged record: the record is still kept
+                    // verbatim, but the caller is told.
+                    if raw_type_code < 500 && fixed_type_name(raw_type_code).is_none() {
+                        let message = format!(
+                            "Record at handle {handle:#X} has unknown fixed object type {raw_type_code}"
+                        );
+                        self.notifications
+                            .notify(NotificationType::Warning, message.clone());
+                        let mut diagnostic = ReadDiagnostic::new(
+                            "unknown-object-type",
+                            ReadStage::RecordStream,
+                            message,
+                        );
+                        diagnostic.source_offset = Some(offset as u64);
+                        diagnostic.source_offset_basis = Some("object-section-byte".to_string());
+                        diagnostic.section = Some("AcDb:AcDbObjects".to_string());
+                        diagnostic.record_handle = Some(handle);
+                        push_read_diagnostic(&mut diagnostics, diagnostic);
+                    }
+                    record_catalog.push(record);
+                }
                 Err((handle, source_offset, failure)) => {
                     skipped_catalog = skipped_catalog.saturating_add(1);
                     let message = match failure {
@@ -1159,7 +1223,7 @@ impl DwgDocumentBuilder {
         let pass1_started = web_time::Instant::now();
         let capture_raw_pass1 = std::env::var_os("ACADRUST_RAW_ALL").is_some();
 
-        for &(handle, offset, _, type_code) in &record_catalog {
+        for &(handle, offset, raw_type_code, type_code) in &record_catalog {
             if is_table_type(type_code) {
                 let (_, mut reader) = match self.obj_reader.read_record_at(offset) {
                     Ok(record) => record,
@@ -1180,7 +1244,8 @@ impl DwgDocumentBuilder {
                         diagnostic.source_offset_basis = Some("object-section-byte".to_string());
                         diagnostic.section = Some("AcDb:AcDbObjects".to_string());
                         diagnostic.record_handle = Some(handle);
-                        diagnostic.record_type = Some(type_code.to_string());
+                        diagnostic.record_type =
+                            Some(Self::record_type_name(&class_names, raw_type_code));
                         push_read_diagnostic(&mut diagnostics, diagnostic);
                         continue;
                     }
@@ -1239,7 +1304,8 @@ impl DwgDocumentBuilder {
                                 Some("object-section-byte".to_string());
                             diagnostic.section = Some("AcDb:AcDbObjects".to_string());
                             diagnostic.record_handle = Some(handle);
-                            diagnostic.record_type = Some(type_code.to_string());
+                            diagnostic.record_type =
+                                Some(Self::record_type_name(&class_names, raw_type_code));
                             push_read_diagnostic(&mut diagnostics, diagnostic);
                             continue;
                         }
@@ -1453,9 +1519,11 @@ impl DwgDocumentBuilder {
                             ParsedEntry::BlockControl(..) | ParsedEntry::VxControl(..)
                         ) {
                             parsed_entries.push(entry);
+                        } else {
+                            consumed_records += 1;
                         }
                     }
-                    Ok(None) if reader.check_error().is_ok() => {}
+                    Ok(None) if reader.check_error().is_ok() => consumed_records += 1,
                     other => {
                         skipped_pass1 += 1;
                         let reason = reader
@@ -1483,7 +1551,8 @@ impl DwgDocumentBuilder {
                         diagnostic.source_offset_basis = Some("object-section-byte".to_string());
                         diagnostic.section = Some("AcDb:AcDbObjects".to_string());
                         diagnostic.record_handle = Some(handle);
-                        diagnostic.record_type = Some(type_code.to_string());
+                        diagnostic.record_type =
+                            Some(Self::record_type_name(&class_names, raw_type_code));
                         push_read_diagnostic(&mut diagnostics, diagnostic);
                     }
                 }
@@ -1690,6 +1759,32 @@ impl DwgDocumentBuilder {
             }
             _ => None,
         });
+        // The `<layer> @ <n>` layers AutoCAD writes for annotative
+        // decomposition (a drawing with annotative objects saved as 2007 or
+        // older) are ordinary layers, not per-viewport overrides: their record
+        // carries XDATA under AcadAnnotativeDecomposition, and the entities
+        // that reference them stay on them (#677).
+        let decomposition_app_handle = parsed_entries.iter().find_map(|entry| match entry {
+            ParsedEntry::AppId(handle, data)
+                if data.name.eq_ignore_ascii_case("AcadAnnotativeDecomposition") =>
+            {
+                Some(*handle)
+            }
+            _ => None,
+        });
+        if let Some(app_handle) = decomposition_app_handle {
+            for entry in &parsed_entries {
+                if let ParsedEntry::Layer(handle, data) = entry {
+                    let decomposed = document
+                        .eed_by_handle
+                        .get(&Handle::from(*handle))
+                        .is_some_and(|eed| eed.iter().any(|(app, _)| *app == app_handle));
+                    if decomposed {
+                        maps.layers.insert(*handle, data.name.clone());
+                    }
+                }
+            }
+        }
         let eed_is_wide = self.obj_reader.version().r2007_plus();
         let mut cleared_default_vports = false;
         if parsed_entries
@@ -2312,7 +2407,7 @@ impl DwgDocumentBuilder {
                                     code: "record-read-failed",
                                     handle,
                                     offset,
-                                    type_code,
+                                    raw_type_code,
                                     recoverable: false,
                                     message: format!(
                                         "Could not read record at handle {handle:#X}, type_code={type_code}: {error}"
@@ -2340,6 +2435,8 @@ impl DwgDocumentBuilder {
                         ));
                     }
                     let entity_start = chunk.output.entities.len();
+                    let object_start = chunk.output.objects.len();
+                    let polyline_start = chunk.pending.polylines.len();
                     let section_style = chunk.output.section_view_style.clone();
                     let section_reps = chunk.output.section_view_reps.len();
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2362,7 +2459,8 @@ impl DwgDocumentBuilder {
                         warning.source_offset_basis = Some("object-section-byte".into());
                         warning.section = Some("AcDb:AcDbObjects".into());
                         warning.record_handle = Some(handle);
-                        warning.record_type = Some(type_code.to_string());
+                        warning.record_type =
+                            Some(Self::record_type_name(&class_names, raw_type_code));
                         push_read_diagnostic(&mut chunk.leader_diagnostics, warning);
                     }
                     if let Some(message) = reader
@@ -2460,7 +2558,7 @@ impl DwgDocumentBuilder {
                             },
                             handle,
                             offset,
-                            type_code,
+                            raw_type_code,
                             recoverable,
                             message: if recoverable {
                                 let name = Self::unknown_object_type_name(&class_names, raw_type_code);
@@ -2473,6 +2571,11 @@ impl DwgDocumentBuilder {
                                 )
                             },
                         });
+                    } else if chunk.output.entities.len() == entity_start
+                        && chunk.output.objects.len() == object_start
+                        && chunk.pending.polylines.len() == polyline_start
+                    {
+                        chunk.consumed += 1;
                     }
                 }
                 chunk
@@ -2516,6 +2619,7 @@ impl DwgDocumentBuilder {
                 decoded_pass2 = decoded_pass2
                     .saturating_add(chunk.output.entities.len())
                     .saturating_add(chunk.output.objects.len());
+                consumed_records = consumed_records.saturating_add(chunk.consumed);
                 document
                     .eed_by_handle
                     .extend(chunk.output.eed_by_handle.drain());
@@ -2595,8 +2699,13 @@ impl DwgDocumentBuilder {
                     diagnostic.source_offset_basis = Some("object-section-byte".to_string());
                     diagnostic.section = Some("AcDb:AcDbObjects".to_string());
                     diagnostic.record_handle = Some(failure.handle);
-                    diagnostic.record_type = Some(failure.type_code.to_string());
-                    push_read_diagnostic(&mut diagnostics, diagnostic);
+                    diagnostic.record_type =
+                        Some(Self::record_type_name(&class_names, failure.raw_type_code));
+                    if failure.recoverable {
+                        push_read_diagnostic(&mut preserved_diagnostics, diagnostic);
+                    } else {
+                        push_read_diagnostic(&mut diagnostics, diagnostic);
+                    }
                 }
                 for (warning_handle, message) in chunk.output.warnings.drain(..) {
                     self.notifications
@@ -2622,6 +2731,12 @@ impl DwgDocumentBuilder {
                 pass2_records.len(),
                 worker_count,
             );
+        }
+        // Strict reads use the first diagnostic to explain a skipped record.
+        // Append preserved-object notices after the record failures so that
+        // they cannot use the failures' diagnostic budget.
+        for diagnostic in preserved_diagnostics {
+            push_read_diagnostic(&mut diagnostics, diagnostic);
         }
         // Every record is decoded; the post-pass reads no section bytes.
         self.obj_reader.release_section();
@@ -2653,12 +2768,16 @@ impl DwgDocumentBuilder {
                                         bulge: d.bulge,
                                         curve_tangent: d.tangent_dir,
                                         id: d.vertex_id,
+                                        handle: d.handle,
                                     })
                                 } else {
                                     None
                                 }
                             })
                             .collect();
+                        // collect() reuses the larger pending buffer
+                        e.vertices.shrink_to_fit();
+                        e.seqend_handle = pending.seqends.get(&poly_handle).copied();
                     }
                     EntityType::Polyline3D(ref mut e) => {
                         e.vertices = verts
@@ -2667,7 +2786,7 @@ impl DwgDocumentBuilder {
                                 if let PendingVertex::V3D(d, ec) = v {
                                     Some(crate::entities::polyline3d::Vertex3DPolyline {
                                         handle: d.handle,
-                                        layer: ec.layer,
+                                        layer: ec.layer(),
                                         position: d.position,
                                         flags: d.flags as i32,
                                     })
@@ -2676,13 +2795,14 @@ impl DwgDocumentBuilder {
                                 }
                             })
                             .collect();
+                        e.vertices.shrink_to_fit();
                     }
                     EntityType::PolyfaceMesh(ref mut e) => {
                         for v in verts {
                             match v {
                                 PendingVertex::V3D(d, ec) => {
                                     e.vertices.push(crate::entities::polyface_mesh::PolyfaceVertex {
-                                        common: *ec,
+                                        common: ec.into_common(d.handle),
                                         location: d.position,
                                         flags: crate::entities::polyface_mesh::PolyfaceVertexFlags::from_bits_truncate(d.flags as i16),
                                         bulge: 0.0,
@@ -2706,6 +2826,8 @@ impl DwgDocumentBuilder {
                                 _ => {}
                             }
                         }
+                        e.vertices.shrink_to_fit();
+                        e.faces.shrink_to_fit();
                         // Restore the seqend handle for this polyface mesh
                         if let Some(sh) = pending.seqends.get(&poly_handle).copied() {
                             e.seqend_handle = Some(sh);
@@ -2717,7 +2839,7 @@ impl DwgDocumentBuilder {
                             .filter_map(|v| {
                                 if let PendingVertex::V3D(d, ec) = v {
                                     Some(crate::entities::polygon_mesh::PolygonMeshVertex {
-                                        common: *ec,
+                                        common: ec.into_common(d.handle),
                                         location: d.position,
                                         flags: i16::from(d.flags),
                                     })
@@ -2726,6 +2848,7 @@ impl DwgDocumentBuilder {
                                 }
                             })
                             .collect();
+                        e.vertices.shrink_to_fit();
                     }
                     _ => {}
                 }
@@ -2991,12 +3114,15 @@ impl DwgDocumentBuilder {
             document.header.handle_seed = max_from_reader + 1;
         }
 
-        // ── Post-pass: Resolve root dictionary handle ──────────────────
+        // ── Post-pass: root dictionary ─────────────────────────────────
         //
-        // The DWG header often stores dictionary handles as relative
-        // references that resolve to 0 during header reading.  Now that
-        // all objects have been read, scan for the actual root dictionary
-        // (owner == NULL) and update the header.
+        // The header's named-objects dictionary reference (an absolute hard
+        // owner reference, read with the other header handles) names the
+        // root dictionary. When that record is not a dictionary the file is
+        // damaged: some damaged files point NOD at a table control and give
+        // every top-level dictionary that same invalid owner. Preserve those
+        // valid child dictionaries behind a fresh root instead of writing a
+        // null NOD, which makes ODA demand recovery.
         let root_is_dictionary = matches!(
             document
                 .objects
@@ -3004,210 +3130,188 @@ impl DwgDocumentBuilder {
             Some(crate::objects::ObjectType::Dictionary(_))
         );
         if !root_is_dictionary {
-            let mut best = Handle::NULL;
-            let mut best_count = 0usize;
-            for (h, obj) in &document.objects {
-                if let crate::objects::ObjectType::Dictionary(dict) = obj {
-                    if dict.owner.is_null() {
-                        if dict.entries.len() > best_count
-                            || (dict.entries.len() == best_count && h.value() > best.value())
-                        {
-                            best = *h;
-                            best_count = dict.entries.len();
-                        }
+            let header_root = document.header.named_objects_dict_handle;
+            let mut invalid_root_votes: HashMap<Handle, usize> = HashMap::new();
+            for (handle, reactors) in &document.reactors_by_handle {
+                if !matches!(
+                    document.objects.get(handle),
+                    Some(
+                        crate::objects::ObjectType::Dictionary(_)
+                            | crate::objects::ObjectType::DictionaryWithDefault(_)
+                    )
+                ) {
+                    continue;
+                }
+                for reactor in reactors {
+                    if !matches!(
+                        document.objects.get(reactor),
+                        Some(crate::objects::ObjectType::Dictionary(_))
+                    ) {
+                        *invalid_root_votes.entry(*reactor).or_default() += 1;
                     }
                 }
             }
-            if !best.is_null() {
-                document.header.named_objects_dict_handle = best;
-            } else {
-                // Some damaged files point NOD at a table control and give
-                // every top-level dictionary that same invalid owner. Preserve
-                // those valid child dictionaries behind a fresh root instead
-                // of writing a null NOD, which makes ODA demand recovery.
-                let header_root = document.header.named_objects_dict_handle;
-                let mut invalid_root_votes: HashMap<Handle, usize> = HashMap::new();
-                for (handle, reactors) in &document.reactors_by_handle {
-                    if !matches!(
-                        document.objects.get(handle),
-                        Some(
-                            crate::objects::ObjectType::Dictionary(_)
-                                | crate::objects::ObjectType::DictionaryWithDefault(_)
-                        )
-                    ) {
-                        continue;
-                    }
-                    for reactor in reactors {
-                        if !matches!(
-                            document.objects.get(reactor),
-                            Some(crate::objects::ObjectType::Dictionary(_))
-                        ) {
-                            *invalid_root_votes.entry(*reactor).or_default() += 1;
-                        }
-                    }
+            let previous_root = invalid_root_votes
+                .into_iter()
+                .max_by_key(|(_, count)| *count)
+                .map(|(handle, _)| handle)
+                .filter(|handle| !handle.is_null())
+                .unwrap_or(header_root);
+            let root_handle = document.allocate_handle();
+            let children = [
+                ("ACAD_GROUP", document.header.acad_group_dict_handle),
+                (
+                    "ACAD_MLINESTYLE",
+                    document.header.acad_mlinestyle_dict_handle,
+                ),
+                ("ACAD_LAYOUT", document.header.acad_layout_dict_handle),
+                (
+                    "ACAD_PLOTSETTINGS",
+                    document.header.acad_plotsettings_dict_handle,
+                ),
+                (
+                    "ACAD_PLOTSTYLENAME",
+                    document.header.acad_plotstylename_dict_handle,
+                ),
+                ("ACAD_MATERIAL", document.header.acad_material_dict_handle),
+                ("ACAD_COLOR", document.header.acad_color_dict_handle),
+                (
+                    "ACAD_VISUALSTYLE",
+                    document.header.acad_visualstyle_dict_handle,
+                ),
+            ];
+            let mut root = crate::objects::Dictionary::new();
+            root.handle = root_handle;
+            for (name, child_handle) in children {
+                let child_is_dictionary = matches!(
+                    document.objects.get(&child_handle),
+                    Some(
+                        crate::objects::ObjectType::Dictionary(_)
+                            | crate::objects::ObjectType::DictionaryWithDefault(_)
+                    )
+                );
+                if !child_is_dictionary {
+                    continue;
                 }
-                let previous_root = invalid_root_votes
-                    .into_iter()
-                    .max_by_key(|(_, count)| *count)
-                    .map(|(handle, _)| handle)
-                    .filter(|handle| !handle.is_null())
-                    .unwrap_or(header_root);
-                let root_handle = document.allocate_handle();
-                let children = [
-                    ("ACAD_GROUP", document.header.acad_group_dict_handle),
-                    (
-                        "ACAD_MLINESTYLE",
-                        document.header.acad_mlinestyle_dict_handle,
-                    ),
-                    ("ACAD_LAYOUT", document.header.acad_layout_dict_handle),
-                    (
-                        "ACAD_PLOTSETTINGS",
-                        document.header.acad_plotsettings_dict_handle,
-                    ),
-                    (
-                        "ACAD_PLOTSTYLENAME",
-                        document.header.acad_plotstylename_dict_handle,
-                    ),
-                    ("ACAD_MATERIAL", document.header.acad_material_dict_handle),
-                    ("ACAD_COLOR", document.header.acad_color_dict_handle),
-                    (
-                        "ACAD_VISUALSTYLE",
-                        document.header.acad_visualstyle_dict_handle,
-                    ),
-                ];
-                let mut root = crate::objects::Dictionary::new();
-                root.handle = root_handle;
-                for (name, child_handle) in children {
-                    let child_is_dictionary = matches!(
-                        document.objects.get(&child_handle),
-                        Some(
-                            crate::objects::ObjectType::Dictionary(_)
-                                | crate::objects::ObjectType::DictionaryWithDefault(_)
-                        )
-                    );
-                    if !child_is_dictionary {
-                        continue;
-                    }
-                    root.add_entry(name, child_handle);
-                    if let Some(child) = document.objects.get_mut(&child_handle) {
-                        match child {
-                            crate::objects::ObjectType::Dictionary(dictionary) => {
-                                dictionary.owner = root_handle;
-                            }
-                            crate::objects::ObjectType::DictionaryWithDefault(dictionary) => {
-                                dictionary.owner = root_handle;
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(reactors) = document.reactors_by_handle.get_mut(&child_handle) {
-                        for reactor in reactors {
-                            if *reactor == previous_root {
-                                *reactor = root_handle;
-                            }
-                        }
-                    }
-                }
-
-                // A damaged NOD often leaves every former root child with a
-                // reactor pointing at the non-dictionary header handle. Repair
-                // all of those references, not only the few child handles that
-                // survived header decoding. Keep every recovered dictionary
-                // reachable from the fresh root; known roles retain their
-                // standard names, unknown roles get stable recovery names.
-                let top_level: Vec<Handle> = document
-                    .reactors_by_handle
-                    .iter()
-                    .filter_map(|(handle, reactors)| {
-                        reactors.contains(&previous_root).then_some(*handle)
-                    })
-                    .collect();
-                for child_handle in top_level {
-                    let inferred_name = match document.objects.get(&child_handle) {
-                        Some(crate::objects::ObjectType::Dictionary(dictionary)) => {
-                            let values: Vec<&crate::objects::ObjectType> = dictionary
-                                .entries
-                                .iter()
-                                .filter_map(|(_, handle)| document.objects.get(handle))
-                                .collect();
-                            if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::Layout(_))
-                            }) {
-                                "ACAD_LAYOUT".to_string()
-                            } else if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::MLineStyle(_))
-                            }) {
-                                "ACAD_MLINESTYLE".to_string()
-                            } else if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::PlotSettings(_))
-                            }) {
-                                "ACAD_PLOTSETTINGS".to_string()
-                            } else if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::MultiLeaderStyle(_))
-                            }) {
-                                "ACAD_MLEADERSTYLE".to_string()
-                            } else if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::TableStyle(_))
-                            }) {
-                                "ACAD_TABLESTYLE".to_string()
-                            } else if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::Scale(_))
-                            }) {
-                                "ACAD_SCALELIST".to_string()
-                            } else if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::VisualStyle(_))
-                            }) {
-                                "ACAD_VISUALSTYLE".to_string()
-                            } else if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::Material(_))
-                            }) {
-                                "ACAD_MATERIAL".to_string()
-                            } else if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::BookColor(_))
-                            }) {
-                                "ACAD_COLOR".to_string()
-                            } else if values.iter().any(|object| {
-                                matches!(object, crate::objects::ObjectType::Group(_))
-                            }) {
-                                "ACAD_GROUP".to_string()
-                            } else if dictionary.get("AcDsRecords").is_some()
-                                || dictionary.get("AcDsSchemas").is_some()
-                            {
-                                "ACAD_ACDSRECORDS".to_string()
-                            } else if dictionary.get("CANNOSCALE").is_some() {
-                                "AcDbVariableDictionary".to_string()
-                            } else {
-                                format!("RECOVERED_{:X}", child_handle.value())
-                            }
-                        }
-                        _ => continue,
-                    };
-                    let name = if root.get(&inferred_name).is_some() {
-                        format!("RECOVERED_{:X}", child_handle.value())
-                    } else {
-                        inferred_name
-                    };
-                    root.add_entry(name, child_handle);
-                    if let Some(crate::objects::ObjectType::Dictionary(dictionary)) =
-                        document.objects.get_mut(&child_handle)
-                    {
-                        if dictionary.owner.is_null() || dictionary.owner == previous_root {
+                root.add_entry(name, child_handle);
+                if let Some(child) = document.objects.get_mut(&child_handle) {
+                    match child {
+                        crate::objects::ObjectType::Dictionary(dictionary) => {
                             dictionary.owner = root_handle;
                         }
+                        crate::objects::ObjectType::DictionaryWithDefault(dictionary) => {
+                            dictionary.owner = root_handle;
+                        }
+                        _ => {}
                     }
-                    if let Some(reactors) = document.reactors_by_handle.get_mut(&child_handle) {
-                        for reactor in reactors {
-                            if *reactor == previous_root {
-                                *reactor = root_handle;
-                            }
+                }
+                if let Some(reactors) = document.reactors_by_handle.get_mut(&child_handle) {
+                    for reactor in reactors {
+                        if *reactor == previous_root {
+                            *reactor = root_handle;
                         }
                     }
                 }
-                document
-                    .objects
-                    .insert(root_handle, crate::objects::ObjectType::Dictionary(root));
-                document.header.named_objects_dict_handle = root_handle;
             }
+
+            // A damaged NOD often leaves every former root child with a
+            // reactor pointing at the non-dictionary header handle. Repair
+            // all of those references, not only the few child handles that
+            // survived header decoding. Keep every recovered dictionary
+            // reachable from the fresh root; known roles retain their
+            // standard names, unknown roles get stable recovery names.
+            let top_level: Vec<Handle> = document
+                .reactors_by_handle
+                .iter()
+                .filter_map(|(handle, reactors)| {
+                    reactors.contains(&previous_root).then_some(*handle)
+                })
+                .collect();
+            for child_handle in top_level {
+                let inferred_name = match document.objects.get(&child_handle) {
+                    Some(crate::objects::ObjectType::Dictionary(dictionary)) => {
+                        let values: Vec<&crate::objects::ObjectType> = dictionary
+                            .entries
+                            .iter()
+                            .filter_map(|(_, handle)| document.objects.get(handle))
+                            .collect();
+                        if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::Layout(_))
+                        }) {
+                            "ACAD_LAYOUT".to_string()
+                        } else if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::MLineStyle(_))
+                        }) {
+                            "ACAD_MLINESTYLE".to_string()
+                        } else if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::PlotSettings(_))
+                        }) {
+                            "ACAD_PLOTSETTINGS".to_string()
+                        } else if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::MultiLeaderStyle(_))
+                        }) {
+                            "ACAD_MLEADERSTYLE".to_string()
+                        } else if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::TableStyle(_))
+                        }) {
+                            "ACAD_TABLESTYLE".to_string()
+                        } else if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::Scale(_))
+                        }) {
+                            "ACAD_SCALELIST".to_string()
+                        } else if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::VisualStyle(_))
+                        }) {
+                            "ACAD_VISUALSTYLE".to_string()
+                        } else if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::Material(_))
+                        }) {
+                            "ACAD_MATERIAL".to_string()
+                        } else if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::BookColor(_))
+                        }) {
+                            "ACAD_COLOR".to_string()
+                        } else if values.iter().any(|object| {
+                            matches!(object, crate::objects::ObjectType::Group(_))
+                        }) {
+                            "ACAD_GROUP".to_string()
+                        } else if dictionary.get("AcDsRecords").is_some()
+                            || dictionary.get("AcDsSchemas").is_some()
+                        {
+                            "ACAD_ACDSRECORDS".to_string()
+                        } else if dictionary.get("CANNOSCALE").is_some() {
+                            "AcDbVariableDictionary".to_string()
+                        } else {
+                            format!("RECOVERED_{:X}", child_handle.value())
+                        }
+                    }
+                    _ => continue,
+                };
+                let name = if root.get(&inferred_name).is_some() {
+                    format!("RECOVERED_{:X}", child_handle.value())
+                } else {
+                    inferred_name
+                };
+                root.add_entry(name, child_handle);
+                if let Some(crate::objects::ObjectType::Dictionary(dictionary)) =
+                    document.objects.get_mut(&child_handle)
+                {
+                    if dictionary.owner.is_null() || dictionary.owner == previous_root {
+                        dictionary.owner = root_handle;
+                    }
+                }
+                if let Some(reactors) = document.reactors_by_handle.get_mut(&child_handle) {
+                    for reactor in reactors {
+                        if *reactor == previous_root {
+                            *reactor = root_handle;
+                        }
+                    }
+                }
+            }
+            document
+                .objects
+                .insert(root_handle, crate::objects::ObjectType::Dictionary(root));
+            document.header.named_objects_dict_handle = root_handle;
         }
 
         document.name_mleader_styles_from_dictionary();
@@ -3469,41 +3573,6 @@ impl DwgDocumentBuilder {
             eprintln!(
                 "[perf] dwg-build eed={:.1}ms",
                 eed_started.elapsed().as_secs_f64() * 1000.0,
-            );
-        }
-
-        let acis_started = web_time::Instant::now();
-        // ── AcDs SAB ordering ──────────────────────────────────────────────
-        // R2013+ modeler geometry (3DSOLID/REGION/BODY/SURFACE) is stored as
-        // SAB blobs in the AcDs section, one per entity whose `has_ds_data` bit
-        // is set. The AcDs data-store indexes those blobs through a search
-        // segment sorted ascending by owning-entity handle, and the blobs are
-        // laid out in that same record order — so the i-th blob (in file order)
-        // belongs to the i-th flagged modeler entity taken in ascending handle
-        // order. `attach_acds_sab_blobs` pairs blob[i] with this list's i-th
-        // handle. (Ordering by object-stream file offset instead mispaired
-        // blobs whenever the object-stream order diverged from handle order.)
-        {
-            let mut ordered: Vec<Handle> = document
-                .entities()
-                .filter(|e| {
-                    matches!(
-                        e,
-                        EntityType::Solid3D(_)
-                            | EntityType::Region(_)
-                            | EntityType::Body(_)
-                            | EntityType::Surface(_)
-                    ) && e.common().has_ds_data
-                })
-                .map(|e| e.common().handle)
-                .collect();
-            ordered.sort_by_key(|h| h.value());
-            document.acis_sab_handles = ordered;
-        }
-        if perf {
-            eprintln!(
-                "[perf] dwg-build acis-order={:.1}ms",
-                acis_started.elapsed().as_secs_f64() * 1000.0,
             );
         }
 
@@ -3816,6 +3885,12 @@ impl DwgDocumentBuilder {
         }
         document.header.handle_seed = document.header.handle_seed.max(next_handle);
 
+        // A seeded default the file has no record of - the Standard dimension
+        // style of a drawing that only uses ISO-25 - still names the seeded
+        // text style's handle, which the file may have given to a record of
+        // another table; point it at the file's text style of the same name.
+        crate::io::dxf::rewire_stale_text_style_references(document);
+
         document.header.current_layer_name = document
             .layers
             .iter()
@@ -4017,6 +4092,8 @@ impl DwgDocumentBuilder {
             skipped_records: skipped_catalog
                 .saturating_add(skipped_pass1 as usize)
                 .saturating_add(skipped_pass2 as usize),
+            consumed_records,
+            ignored_records: unused_records,
             diagnostics,
         }
     }
@@ -5331,6 +5408,7 @@ impl DwgDocumentBuilder {
                     e.mtext_flag = MTextFlag::from_value(data.att_type as i16);
                     e.is_multiline = data.att_type > 1;
                     e.line_count = e.default_value.matches("\\P").count() as i16 + 1;
+                    e.single_line_value = data.single_line_value;
                     e.embedded_mtext = data.embedded_mtext.map(|mtext| {
                         Box::new(mtext_from_data(mtext, EntityCommon::default(), &maps))
                     });
@@ -5392,6 +5470,7 @@ impl DwgDocumentBuilder {
                     e.mtext_flag = MTextFlag::from_value(data.att_type as i16);
                     e.is_multiline = data.att_type > 1;
                     e.line_count = e.value.matches("\\P").count() as i16 + 1;
+                    e.single_line_value = data.single_line_value;
                     e.embedded_mtext = data.embedded_mtext.map(|mtext| {
                         Box::new(mtext_from_data(mtext, EntityCommon::default(), &maps))
                     });
@@ -5445,23 +5524,29 @@ impl DwgDocumentBuilder {
                         .or_default()
                         .push(PendingVertex::V2D(data));
                 }
-                OBJ_VERTEX_3D | OBJ_VERTEX_MESH => {
+                OBJ_VERTEX_3D => {
                     let mut data = entities::read_vertex3d(&mut reader);
                     data.handle = entity_common.handle;
                     pending
                         .vertices
                         .entry(entity_data.owner_handle)
                         .or_default()
-                        .push(PendingVertex::V3D(data, Box::new(entity_common)));
+                        .push(PendingVertex::V3D(
+                            data,
+                            PendingVertexCommon::Layer(entity_common.layer),
+                        ));
                 }
-                OBJ_VERTEX_PFACE => {
+                OBJ_VERTEX_MESH | OBJ_VERTEX_PFACE => {
                     let mut data = entities::read_vertex3d(&mut reader);
                     data.handle = entity_common.handle;
                     pending
                         .vertices
                         .entry(entity_data.owner_handle)
                         .or_default()
-                        .push(PendingVertex::V3D(data, Box::new(entity_common)));
+                        .push(PendingVertex::V3D(
+                            data,
+                            PendingVertexCommon::Full(Box::new(entity_common)),
+                        ));
                 }
                 OBJ_VERTEX_PFACE_FACE => {
                     let mut data = entities::read_pface_face(&mut reader);
@@ -5583,11 +5668,10 @@ impl DwgDocumentBuilder {
                     let data = entities::read_ole2frame(&mut reader, self.obj_reader.version());
                     let mut e = Ole2Frame::new();
                     e.common = entity_common;
-                    e.ole_object_type = OleObjectType::from_i16(data.object_type);
-                    e.upper_left_corner = data.upper_left;
-                    e.lower_right_corner = data.lower_right;
-                    e.storage = data.storage;
-                    e.envelope = data.envelope;
+                    // The record's leading BS is the OLE version (DXF 70); the
+                    // item type comes from the frame header (set_payload).
+                    e.version = data.object_type;
+                    (e.upper_left_corner, e.lower_right_corner) = e.set_payload(&data.data);
                     e.dwg_mode = data.mode;
                     e.is_paper_space = data.mode == 1;
                     e.lock_aspect = data.lock_aspect;
@@ -6247,7 +6331,7 @@ impl DwgDocumentBuilder {
                         Handle::from(ps.visual_style_handle);
                     document.objects.insert(
                         Handle::from(handle),
-                        crate::objects::ObjectType::Layout(obj),
+                        crate::objects::ObjectType::Layout(Box::new(obj)),
                     );
                 }
                 OBJ_GROUP => {
@@ -6425,7 +6509,7 @@ impl DwgDocumentBuilder {
                         Handle::from(data.visual_style_handle);
                     document.objects.insert(
                         Handle::from(handle),
-                        crate::objects::ObjectType::PlotSettings(obj),
+                        crate::objects::ObjectType::PlotSettings(Box::new(obj)),
                     );
                 }
                 OBJ_MLEADERSTYLE => {
@@ -6512,7 +6596,7 @@ impl DwgDocumentBuilder {
                     obj.unknown_flag_298 = data.unknown_flag_298;
                     document.objects.insert(
                         Handle::from(handle),
-                        crate::objects::ObjectType::MultiLeaderStyle(obj),
+                        crate::objects::ObjectType::MultiLeaderStyle(Box::new(obj)),
                     );
                 }
                 OBJ_IMAGEDEF => {
@@ -6551,6 +6635,13 @@ impl DwgDocumentBuilder {
                     let mut obj = crate::objects::UnderlayDefinition::new(utype);
                     obj.handle = Handle::from(handle);
                     obj.owner_handle = owner_handle;
+                    // The underlays that use the definition.
+                    obj.reactors = non_entity_data
+                        .reactors
+                        .iter()
+                        .copied()
+                        .map(Handle::from)
+                        .collect();
                     obj.file_path = data.file_path;
                     obj.page_name = data.page_name;
                     document.objects.insert(
@@ -6687,36 +6778,18 @@ impl DwgDocumentBuilder {
                     }
                 }
                 OBJ_PROXY_OBJECT => {
-                    let class_id = reader.read_bit_long();
-                    let dxf_subclass = if self.obj_reader.dxf_version()
-                        > crate::types::DxfVersion::AC1015
-                    {
-                        reader.read_variable_text()
-                    } else {
-                        String::new()
-                    };
-                    let (version, dwg_version, maintenance_version) = if self
-                        .obj_reader
-                        .version()
-                        .r2018_plus(self.obj_reader.dxf_version())
-                    {
-                        let dwg_version = reader.read_bit_long();
-                        let maintenance_version = reader.read_bit_long();
-                        (
-                            (maintenance_version << 16)
-                                | (dwg_version & 0xffff),
-                            dwg_version,
-                            maintenance_version,
-                        )
-                    } else {
-                        let version = reader.read_bit_long();
-                        (version, version & 0xffff, version >> 16)
-                    };
-                    let from_dxf = if self.obj_reader.version().r2000_plus() {
-                        reader.read_bit()
-                    } else {
-                        false
-                    };
+                    let entities::ProxyFields {
+                        class_id,
+                        dxf_subclass,
+                        version,
+                        dwg_version,
+                        maintenance_version,
+                        from_dxf,
+                    } = entities::read_proxy_fields(
+                        &mut reader,
+                        self.obj_reader.version(),
+                        self.obj_reader.dxf_version(),
+                    );
                     let object_data_bits = reader.main_remaining_bits() as u32;
                     let mut object_data =
                         vec![0u8; object_data_bits.div_ceil(8) as usize];
@@ -6773,7 +6846,7 @@ impl DwgDocumentBuilder {
                         )
                     {
                         crate::objects::ObjectType::RegisteredClass(
-                            crate::objects::RegisteredClassObject {
+                            Box::new(crate::objects::RegisteredClassObject {
                                 handle: Handle::from(handle),
                                 owner: owner_handle,
                                 reactors: non_entity_data
@@ -6793,11 +6866,11 @@ impl DwgDocumentBuilder {
                                 raw_dwg_data: None,
                                 raw_dwg_handle_bits: 0,
                                 raw_dwg_version: None,
-                            },
+                            }),
                         )
                     } else {
                         crate::objects::ObjectType::ProxyObject(
-                            crate::objects::ProxyObject {
+                            Box::new(crate::objects::ProxyObject {
                                 handle: Handle::from(handle),
                                 owner: owner_handle,
                                 reactors: non_entity_data
@@ -6824,7 +6897,7 @@ impl DwgDocumentBuilder {
                                     ),
                                 object_ids,
                                 dxf_data: Vec::new(),
-                            },
+                            }),
                         )
                     };
                     document.objects.insert(
@@ -6870,7 +6943,7 @@ impl DwgDocumentBuilder {
                         .map(Handle::from);
                     document.objects.insert(
                         Handle::from(handle),
-                        crate::objects::ObjectType::Material(obj),
+                        crate::objects::ObjectType::Material(Box::new(obj)),
                     );
                 }
                 OBJ_TABLECONTENT | OBJ_TABLETEMPLATE => {
@@ -6914,9 +6987,9 @@ impl DwgDocumentBuilder {
                     obj.table_style_handle = (style_handle != 0)
                         .then(|| Handle::from(style_handle));
                     let object = if type_code == OBJ_TABLETEMPLATE {
-                        crate::objects::ObjectType::TableTemplate(obj)
+                        crate::objects::ObjectType::TableTemplate(Box::new(obj))
                     } else {
-                        crate::objects::ObjectType::TableContent(obj)
+                        crate::objects::ObjectType::TableContent(Box::new(obj))
                     };
                     document.objects.insert(Handle::from(handle), object);
                 }
@@ -6927,7 +7000,7 @@ impl DwgDocumentBuilder {
                     obj.owner_handle = owner_handle;
                     document.objects.insert(
                         Handle::from(handle),
-                        crate::objects::ObjectType::TableStyle(obj),
+                        crate::objects::ObjectType::TableStyle(Box::new(obj)),
                     );
                 }
                 OBJ_GEODATA => {
@@ -6995,12 +7068,12 @@ impl DwgDocumentBuilder {
                     obj.civil_unknown_flag1 = data.civil_unknown_flag1;
                     obj.civil_zero_point1 = data.civil_zero_point1;
                     obj.civil_zero_point2 = data.civil_zero_point2;
-                    obj.civil_unknown_flag2 = data.civil_unknown_flag2;
                     obj.civil_north_angle_degrees = data.civil_north_angle_degrees;
                     obj.civil_north_angle_radians = data.civil_north_angle_radians;
+                    obj.civil_trailing_words = data.civil_trailing_words;
                     document.objects.insert(
                         Handle::from(handle),
-                        crate::objects::ObjectType::GeoData(obj),
+                        crate::objects::ObjectType::GeoData(Box::new(obj)),
                     );
                 }
                 OBJ_SPATIALFILTER => {
@@ -7019,7 +7092,7 @@ impl DwgDocumentBuilder {
                     obj.clip_bound_transform = matrix_from_dxf_4x3(&data.clip_bound_transform);
                     document.objects.insert(
                         Handle::from(handle),
-                        crate::objects::ObjectType::SpatialFilter(obj),
+                        crate::objects::ObjectType::SpatialFilter(Box::new(obj)),
                     );
                 }
                 OBJ_BLOCKVISIBILITYPARAMETER => {
@@ -7031,7 +7104,7 @@ impl DwgDocumentBuilder {
                         .insert(Handle::from(handle), param.clone());
                     document.objects.insert(
                         Handle::from(handle),
-                        crate::objects::ObjectType::BlockVisibilityParameter(param),
+                        crate::objects::ObjectType::BlockVisibilityParameter(Box::new(param)),
                     );
                 }
                 OBJ_BLOCKREPRESENTATIONDATA => {
@@ -7090,7 +7163,7 @@ impl DwgDocumentBuilder {
                     );
                     document.objects.insert(
                         Handle::from(handle),
-                        crate::objects::ObjectType::Field(data),
+                        crate::objects::ObjectType::Field(Box::new(data)),
                     );
                 }
                 OBJ_FIELDLIST => {
@@ -7349,21 +7422,37 @@ impl DwgDocumentBuilder {
                             );
                             return;
                         }
-                        if matches!(
-                            class_name_upper.as_str(),
-                            "ACAD_PROXY_OBJECT_WRAPPER"
-                                | "AEC_REFEDIT_STATUS_TRACKER"
-                                | "EXACXREFPANELOBJECT"
-                                | "XREFPANELOBJECT"
-                                | "NPOCOLLECTION"
-                                | "MCDBCONTAINER2"
-                        ) {
+                        // A view whose record carries fields past the ones the
+                        // model reads would be written back short; it keeps its
+                        // stored bytes instead.
+                        let unread_view_rep = class_name_upper == "ACDBVIEWREP" && {
+                            let mut trial = reader.clone();
+                            crate::io::dwg::dwg_stream_readers::object_reader::class_object::read_class_object_data(
+                                &mut trial,
+                                dxf_name,
+                                self.obj_reader.version(),
+                                self.obj_reader.dxf_version(),
+                            )
+                            .is_some()
+                                && trial.main_remaining_bits() > 7
+                        };
+                        if unread_view_rep
+                            || matches!(
+                                class_name_upper.as_str(),
+                                "ACAD_PROXY_OBJECT_WRAPPER"
+                                    | "AEC_REFEDIT_STATUS_TRACKER"
+                                    | "EXACXREFPANELOBJECT"
+                                    | "XREFPANELOBJECT"
+                                    | "NPOCOLLECTION"
+                                    | "MCDBCONTAINER2"
+                            )
+                        {
                             let (payload, object_ids) =
                                 read_registered_payload(&mut reader, handle);
                             document.objects.insert(
                                 Handle::from(handle),
                                 crate::objects::ObjectType::RegisteredClass(
-                                    crate::objects::RegisteredClassObject {
+                                    Box::new(crate::objects::RegisteredClassObject {
                                         handle: Handle::from(handle),
                                         owner: owner_handle,
                                         reactors: non_entity_data
@@ -7387,7 +7476,7 @@ impl DwgDocumentBuilder {
                                         raw_dwg_data: Some(reader.raw_merged_data()),
                                         raw_dwg_handle_bits: reader.get_handle_bits(),
                                         raw_dwg_version: Some(document.version),
-                                    },
+                                    }),
                                 ),
                             );
                             return;
@@ -7628,58 +7717,87 @@ impl DwgDocumentBuilder {
                                 // the historical one-bit base (default flag),
                                 // while the generic ODA §20.4.89 layout has a
                                 // preceding file-to-extension-dictionary bit.
-                                // Try the native form first and fall back to
-                                // the two-bit ODA form when its bounded decode
-                                // rejects the payload (issue134/native reA).
+                                // A record is in the form whose decode ends
+                                // exactly at the end of its data. The wrong
+                                // form can decode without an error: a two-bit
+                                // record of a default context reads as a
+                                // native one with no leader roots and leaves
+                                // most of the record unread.
+                                let version = self.obj_reader.version();
+                                let dxf_version = self.obj_reader.dxf_version();
                                 let mut legacy = reader.clone();
                                 let legacy_is_default = legacy.read_bit();
                                 let legacy_scale = legacy.read_handle();
                                 let legacy_context =
                                     entities::read_multileader_annotation_context(
                                         &mut legacy,
-                                        self.obj_reader.version(),
-                                        self.obj_reader.dxf_version(),
+                                        version,
+                                        dxf_version,
                                         true,
                                     );
                                 let legacy_ok = legacy.check_error().is_ok();
+                                let legacy_fits =
+                                    legacy_ok && legacy.main_remaining_bits() == 0;
+                                let oda = if legacy_fits {
+                                    None
+                                } else {
+                                    let mut oda = reader.clone();
+                                    let has_file_to_extension_dictionary =
+                                        read_oda_context_file_dictionary_flag(
+                                            &mut oda, version,
+                                        );
+                                    let is_default = oda.read_bit();
+                                    let scale = oda.read_handle();
+                                    let context =
+                                        entities::read_multileader_annotation_context(
+                                            &mut oda,
+                                            version,
+                                            dxf_version,
+                                            true,
+                                        );
+                                    let oda_fits = oda.check_error().is_ok()
+                                        && oda.main_remaining_bits() == 0;
+                                    // Without an exact fit on either side keep
+                                    // the native reading when it has no error.
+                                    (oda_fits || !legacy_ok).then_some((
+                                        oda,
+                                        has_file_to_extension_dictionary,
+                                        is_default,
+                                        scale,
+                                        context,
+                                    ))
+                                };
                                 let (
                                     has_file_to_extension_dictionary,
                                     is_default,
                                     scale,
                                     context,
-                                ) = if legacy_ok {
-                                    *reader = legacy;
-                                    uses_legacy_mleader_context_base = true;
-                                    (
-                                        true,
-                                        legacy_is_default,
-                                        legacy_scale,
-                                        legacy_context,
-                                    )
-                                } else {
-                                    // ODA §20.4.89 layout: the dictionary bit
-                                    // is present. Native AutoCAD records take
-                                    // the branch above and never reach here.
-                                    let has_file_to_extension_dictionary =
-                                        read_oda_context_file_dictionary_flag(
-                                            &mut reader,
-                                            self.obj_reader.version(),
-                                        );
-                                    let is_default = reader.read_bit();
-                                    let scale = reader.read_handle();
-                                    let context =
-                                        entities::read_multileader_annotation_context(
-                                            &mut reader,
-                                            self.obj_reader.version(),
-                                            self.obj_reader.dxf_version(),
-                                            true,
-                                        );
-                                    (
+                                ) = match oda {
+                                    Some((
+                                        oda,
                                         has_file_to_extension_dictionary,
                                         is_default,
                                         scale,
                                         context,
-                                    )
+                                    )) => {
+                                        *reader = oda;
+                                        (
+                                            has_file_to_extension_dictionary,
+                                            is_default,
+                                            scale,
+                                            context,
+                                        )
+                                    }
+                                    None => {
+                                        *reader = legacy;
+                                        uses_legacy_mleader_context_base = true;
+                                        (
+                                            true,
+                                            legacy_is_default,
+                                            legacy_scale,
+                                            legacy_context,
+                                        )
+                                    }
                                 };
                                 Some((
                                     crate::objects::ObjectContextKind::MLeader(
@@ -8175,7 +8293,7 @@ impl DwgDocumentBuilder {
                         };
                         document.objects.insert(
                             Handle::from(handle),
-                            crate::objects::ObjectType::ObjectContextData(object),
+                            crate::objects::ObjectType::ObjectContextData(Box::new(object)),
                         );
                     } else {
                         // Non-modeled context leaf: still capture its annotation
@@ -8336,6 +8454,14 @@ impl DwgDocumentBuilder {
             raw_dwg_version: Some(self.obj_reader.dxf_version()),
         };
         Some((object, common, scale))
+    }
+
+    /// Name a record's type for diagnostics: the DXF name of a fixed type,
+    /// otherwise its class name, as for an unsupported object.
+    fn record_type_name(class_names: &ClassNames, raw_type_code: i16) -> String {
+        fixed_type_name(raw_type_code)
+            .map(str::to_string)
+            .unwrap_or_else(|| Self::unknown_object_type_name(class_names, raw_type_code))
     }
 
     /// Name an unsupported object by its CLASSES-section dxfname when the
@@ -8573,6 +8699,43 @@ mod tests {
                 [0.0, 0.0, 1.0, 0.0],
                 [0.0, 0.0, 0.0, 1.0],
             ]
+        );
+    }
+
+    /// An unnamed ordinary STYLE that complex linetypes draw shapes from is
+    /// the shape-file style behind them, stored without its shape-file flag;
+    /// the read names that role instead of reporting a bare unnamed style
+    /// (#311). The DWG writer writes such a style with the flag (#370), so
+    /// the document is checked as a file from another writer reads.
+    #[test]
+    fn unnamed_style_names_the_linetypes_that_use_it() {
+        use crate::tables::linetype::LineTypeComplexContent;
+        use crate::tables::{LineType, LineTypeComplexData, LineTypeElement, TextStyle};
+        let mut document = CadDocument::new();
+        let mut style = TextStyle::new("");
+        style.font_file = "ltypeshp.shx".into();
+        style.handle = Handle::new(0x500);
+        document.text_styles.add_allow_duplicate(style);
+        let mut linetype = LineType::new("ZIGZAG");
+        let mut dash = LineTypeElement::dash(0.0);
+        dash.complex = Some(LineTypeComplexData {
+            content: LineTypeComplexContent::Shape { shape_number: 131 },
+            style_handle: Handle::new(0x500),
+            ..LineTypeComplexData::default()
+        });
+        linetype.elements.push(dash);
+        document.line_types.add(linetype).unwrap();
+
+        let mut diagnostics = Vec::new();
+        source_state_diagnostics(&document, &mut diagnostics);
+        let message = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "unnamed-text-style")
+            .map(|diagnostic| diagnostic.message.as_str())
+            .expect("the unnamed style is reported");
+        assert!(
+            message.contains("ZIGZAG") && message.contains("ltypeshp.shx"),
+            "{message}"
         );
     }
 }
@@ -9130,7 +9293,7 @@ mod pending_vertex_order_tests {
                         flags: 0,
                         position: Vector3::ZERO,
                     },
-                    Box::new(EntityCommon::new()),
+                    super::PendingVertexCommon::Layer(String::new()),
                 )
             })
             .collect()

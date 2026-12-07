@@ -4,7 +4,6 @@ const END_OF_CHAIN: u32 = 0xFFFF_FFFE;
 const FREE_SECTOR: u32 = 0xFFFF_FFFF;
 const FAT_SECTOR: u32 = 0xFFFF_FFFD;
 const DIFAT_SECTOR: u32 = 0xFFFF_FFFC;
-const MAX_STORAGE_DEPTH: usize = 64;
 const CFB_MAGIC: [u8; 8] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -16,23 +15,15 @@ pub struct StructuredStoragePayload {
 }
 
 impl StructuredStoragePayload {
+    /// Decode `data` as a compound file followed by trailing bytes. Data that
+    /// does not start with a compound file is kept as read, undecoded.
     pub fn decode(data: &[u8]) -> Self {
-        let Some(offset) = data
-            .windows(CFB_MAGIC.len())
-            .position(|window| window == CFB_MAGIC)
-        else {
-            return Self {
-                leading_records: BinaryRecord::split(data, 4096),
-                compound_file: None,
-                trailing_records: Vec::new(),
-            };
-        };
-        match CompoundFile::decode(&data[offset..]) {
+        match CompoundFile::decode(data) {
             Some((compound_file, consumed)) => Self {
-                leading_records: BinaryRecord::split(&data[..offset], 4096),
+                leading_records: Vec::new(),
                 compound_file: Some(compound_file),
                 trailing_records: BinaryRecord::split(
-                    data.get(offset + consumed..).unwrap_or_default(),
+                    data.get(consumed..).unwrap_or_default(),
                     4096,
                 ),
             },
@@ -277,9 +268,8 @@ struct CompoundDecoder<'a> {
     mini_fat: Vec<u32>,
     mini_stream: Vec<u8>,
     directory: Vec<DirectoryEntry>,
-    /// Bytes of stream data this blob may still hand out, across all streams.
-    /// It starts at the blob length, so entries sharing one chain cannot each
-    /// keep their own copy.
+    /// Bytes of stream data left to hand out, across all streams. It starts at
+    /// the blob length, so entries sharing one chain can't each keep a copy.
     budget: std::cell::Cell<usize>,
 }
 
@@ -340,14 +330,14 @@ impl<'a> CompoundDecoder<'a> {
             .collect();
         let mut difat_sector = read_u32(data, 68)?;
         let difat_count = read_u32(data, 72)? as usize;
-        let mut seen_difat = std::collections::HashSet::new();
-        for _ in 0..difat_count.min(data.len() / sector_size) {
+        let sector_count = data.len() / sector_size;
+        let mut difat_seen = std::collections::HashSet::new();
+        for _ in 0..difat_count.min(sector_count) {
             if difat_sector >= DIFAT_SECTOR {
                 break;
             }
-            // A DIFAT chain that revisits a sector is a loop, not a file.
-            if !seen_difat.insert(difat_sector) {
-                return None;
+            if !difat_seen.insert(difat_sector) {
+                return None; // DIFAT loop
             }
             let bytes = sector(difat_sector)?;
             let entries = sector_size / 4;
@@ -360,15 +350,11 @@ impl<'a> CompoundDecoder<'a> {
             difat_sector = read_u32(bytes, (entries - 1) * 4)?;
         }
         let fat_sector_count = read_u32(data, 44)? as usize;
-        // No more FAT sectors than the blob holds sectors, and none twice.
-        if fat_sector_count > data.len() / sector_size {
-            return None;
-        }
         let mut fat = Vec::new();
-        let mut seen_fat = std::collections::HashSet::new();
-        for sector_index in difat.into_iter().take(fat_sector_count) {
-            if !seen_fat.insert(sector_index) {
-                return None;
+        let mut fat_seen = std::collections::HashSet::new();
+        for sector_index in difat.into_iter().take(fat_sector_count.min(sector_count)) {
+            if !fat_seen.insert(sector_index) {
+                return None; // a FAT sector listed twice
             }
             let bytes = sector(sector_index)?;
             fat.extend(bytes.chunks_exact(4).filter_map(|chunk| read_u32(chunk, 0)));
@@ -377,7 +363,7 @@ impl<'a> CompoundDecoder<'a> {
             return None;
         }
         let regular_chain = |start: u32| {
-            read_chain(start, &fat, fat.len() + 1, usize::MAX, |index| {
+            read_chain(start, &fat, fat.len() + 1, |index| {
                 sector(index).map(|bytes| bytes.to_vec())
             })
         };
@@ -447,9 +433,9 @@ impl<'a> CompoundDecoder<'a> {
         depth: usize,
         visited: &mut std::collections::HashSet<usize>,
     ) -> Option<CompoundStorage> {
-        // Storages nested deeper than any real file are dropped, so the
-        // recursion (and the tree it builds) stays shallow.
-        if depth > MAX_STORAGE_DEPTH || !visited.insert(index) {
+        // Real files nest a few storages deep; a crafted directory could
+        // nest thousands and overflow the stack.
+        if depth > 64 || !visited.insert(index) {
             return None;
         }
         let entry = self.directory.get(index)?;
@@ -525,34 +511,32 @@ impl<'a> CompoundDecoder<'a> {
         })
     }
 
-    /// In-order walk of a sibling tree with an explicit stack, so a chain of
-    /// tens of thousands of entries cannot overflow the call stack. Each entry
-    /// is visited at most once.
+    /// The in-order walk of a red-black sibling tree. Iterative: a crafted
+    /// directory can chain tens of thousands of left siblings.
     fn sibling_tree(&self, root: u32) -> Vec<usize> {
         let mut output = Vec::new();
         let mut visited = std::collections::HashSet::new();
-        let mut stack: Vec<usize> = Vec::new();
+        let mut stack = Vec::new();
         let mut current = root;
         loop {
             while current != FREE_SECTOR && visited.insert(current) {
                 let Some(entry) = self.directory.get(current as usize) else {
                     break;
                 };
-                stack.push(current as usize);
+                stack.push(current);
                 current = entry.left;
             }
             let Some(index) = stack.pop() else {
-                break;
+                return output;
             };
-            output.push(index);
-            current = self.directory[index].right;
+            output.push(index as usize);
+            current = self.directory[index as usize].right;
         }
-        output
     }
 
     fn stream_data(&self, entry: &DirectoryEntry) -> Vec<u8> {
-        let size = entry.size as usize;
-        if size == 0 || size > self.budget.get() {
+        let size = (entry.size as usize).min(self.budget.get());
+        if size == 0 {
             return Vec::new();
         }
         let mut output = if entry.size < self.mini_cutoff {
@@ -560,7 +544,6 @@ impl<'a> CompoundDecoder<'a> {
                 entry.start,
                 &self.mini_fat,
                 self.mini_fat.len() + 1,
-                size,
                 |index| {
                     let offset = index as usize * self.mini_sector_size;
                     self.mini_stream
@@ -569,7 +552,7 @@ impl<'a> CompoundDecoder<'a> {
                 },
             )
         } else {
-            read_chain(entry.start, &self.fat, self.fat.len() + 1, size, |index| {
+            read_chain(entry.start, &self.fat, self.fat.len() + 1, |index| {
                 let offset = (index as usize + 1) * self.sector_size;
                 self.data
                     .get(offset..offset + self.sector_size)
@@ -582,26 +565,14 @@ impl<'a> CompoundDecoder<'a> {
     }
 }
 
-/// Follow a sector chain, stopping at a loop, at `limit` sectors or once
-/// `max_bytes` bytes are collected.
-fn read_chain<F>(
-    start: u32,
-    allocation: &[u32],
-    limit: usize,
-    max_bytes: usize,
-    mut read: F,
-) -> Vec<u8>
+fn read_chain<F>(start: u32, allocation: &[u32], limit: usize, mut read: F) -> Vec<u8>
 where
     F: FnMut(u32) -> Option<Vec<u8>>,
 {
     let mut output = Vec::new();
     let mut current = start;
     let mut visited = std::collections::HashSet::new();
-    while current < DIFAT_SECTOR
-        && output.len() < max_bytes
-        && visited.len() < limit
-        && visited.insert(current)
-    {
+    while current < DIFAT_SECTOR && visited.len() < limit && visited.insert(current) {
         let Some(bytes) = read(current) else {
             break;
         };
@@ -746,7 +717,7 @@ fn decode_property(data: &[u8]) -> CompoundPropertyValue {
             let (value, consumed) =
                 decode_scalar(element_type as u32, data.get(offset..).unwrap_or_default());
             values.push(value);
-            offset = align4(offset.saturating_add(consumed));
+            offset = next_element(data, element_type, offset.saturating_add(consumed));
         }
         return CompoundPropertyValue::Vector {
             element_type,
@@ -754,6 +725,24 @@ fn decode_property(data: &[u8]) -> CompoundPropertyValue {
         };
     }
     decode_scalar(variant_type, data.get(4..).unwrap_or_default()).0
+}
+
+/// Where the vector element after one that ends at `end` starts. Elements are padded to 4 bytes,
+/// except that Office writes the strings of a `VT_VECTOR | VT_LPSTR` (or `VT_LPWSTR`) back to
+/// back: the sheet names of an Excel 97-2003 workbook's `\x05DocumentSummaryInformation`, for
+/// one. So after a string the padding is skipped only when it is padding (zero bytes); bytes that
+/// aren't are the next element's length.
+fn next_element(data: &[u8], element_type: u16, end: usize) -> usize {
+    let padded = align4(end);
+    let string = matches!(element_type, 30 | 31);
+    let gap_is_padding = data
+        .get(end..padded)
+        .is_none_or(|gap| gap.iter().all(|byte| *byte == 0));
+    if string && !gap_is_padding {
+        end
+    } else {
+        padded
+    }
 }
 
 fn property_code_page(value: &CompoundPropertyValue) -> Option<u16> {

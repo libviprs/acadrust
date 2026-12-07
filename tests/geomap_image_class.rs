@@ -1,4 +1,4 @@
-//! GEOMAPIMAGE is declared in the CLASSES table the way a real drawing declares it (#79).
+//! GEOMAPIMAGE is declared in the CLASSES table the way a real drawing declares it (#981).
 //!
 //! The values come from the one real CLASS record I could find, in ezdxf's
 //! `houses_of_parliament_georeferenced.dxf`: 1 `GEOMAPIMAGE`, 2 `AcDbGeoMap`,

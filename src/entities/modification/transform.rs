@@ -379,6 +379,7 @@ pub(crate) fn transform_mtext(e: &mut MText, transform: &Transform) {
     if let Some(ref mut h) = e.rectangle_height {
         *h *= scale_factor;
     }
+    scale_inline_heights(&mut e.value, scale_factor);
     let new_normal = transform.apply_rotation(old_normal).normalize();
     // The x-axis direction is a unit vector: AutoCAD's AUDIT rejects an MTEXT
     // whose direction carries the scale factor.
@@ -393,6 +394,40 @@ pub(crate) fn transform_mtext(e: &mut MText, transform: &Transform) {
     } else {
         e.rotation = 0.0;
     }
+}
+
+/// Multiplies every absolute `\H<h>;` height code in MTEXT `contents` by
+/// `factor`; relative `\H<k>x;` codes already follow the entity height.
+pub(crate) fn scale_inline_heights(contents: &mut String, factor: f64) {
+    if (factor - 1.0).abs() < 1e-12 || !contents.contains("\\H") {
+        return;
+    }
+    let mut out = String::with_capacity(contents.len());
+    let mut rest = contents.as_str();
+    while let Some(i) = rest.find('\\') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let next = rest[1..].chars().next();
+        if next == Some('H') {
+            if let Some(end) = rest.find(';') {
+                let value = &rest[2..end];
+                if !value.ends_with(['x', 'X']) {
+                    if let Ok(h) = value.trim().parse::<f64>() {
+                        out.push_str(&format!("\\H{};", h * factor));
+                        rest = &rest[end + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        // Any other code (or `\\`) is copied with its next char so an
+        // escaped backslash never starts a code.
+        let len = 1 + next.map_or(0, char::len_utf8);
+        out.push_str(&rest[..len]);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    *contents = out;
 }
 
 // ── Spline ───────────────────────────────────────────────────────────────────
@@ -470,6 +505,11 @@ fn transform_dimension_angle(
     }
 }
 
+/// Whether a transform left a dimension in its own plane.
+fn same_plane(old_normal: Vector3, new_normal: Vector3) -> bool {
+    (old_normal - new_normal).length_squared() < 1e-18
+}
+
 pub(crate) fn transform_dimension(e: &mut Dimension, transform: &Transform) {
     e.base_mut().common.raw_record = None;
     if let Dimension::Ordinate(d) = e {
@@ -492,6 +532,12 @@ pub(crate) fn transform_dimension(e: &mut Dimension, transform: &Transform) {
         d.base.insertion_point = new_wcs_to_ocs * transform.apply(old_ocs * d.base.insertion_point);
         d.base.normal = new_normal;
 
+        // The horizontal direction is fixed in the plane: a rotate or mirror
+        // in it keeps measuring along the same axis.
+        if same_plane(old_normal, new_normal) {
+            d.refresh_measurement();
+            return;
+        }
         let transformed_axis = new_wcs_to_ocs * transform.apply_rotation(old_axis);
         let mut new_axis_angle = old_axis_angle;
         if transformed_axis.length_squared() > 1e-24 {
@@ -511,8 +557,10 @@ pub(crate) fn transform_dimension(e: &mut Dimension, transform: &Transform) {
     let new_normal = transform_normal(transform, old_normal);
     // A mirror moves a dimension but never mirrors its text: the text keeps
     // the direction it reads in (0 still meaning along the dimension line),
-    // as mirrored text does with MIRRTEXT off.
-    let keep_text = is_reflecting(transform);
+    // as mirrored text does with MIRRTEXT off. The horizontal direction and
+    // the text rotation measured from it are fixed in the plane, so a rotate
+    // in it keeps them too.
+    let keep_text = is_reflecting(transform) || same_plane(old_normal, new_normal);
     // A text rotation of 0 is "along the dimension line", not an angle: the
     // text turns with the line, so it stays 0.
     let text_rotation = if keep_text || e.base().text_rotation == 0.0 {
@@ -576,8 +624,14 @@ pub(crate) fn transform_dimension(e: &mut Dimension, transform: &Transform) {
                 d.ext_line_rotation = ext_line_rotation;
             }
         }
-        Dimension::Radius(d) => d.angle_vertex = transform.apply(d.angle_vertex),
-        Dimension::Diameter(d) => d.angle_vertex = transform.apply(d.angle_vertex),
+        Dimension::Radius(d) => {
+            d.angle_vertex = transform.apply(d.angle_vertex);
+            d.leader_length *= transform.apply_rotation(Vector3::new(1.0, 0.0, 0.0)).length();
+        }
+        Dimension::Diameter(d) => {
+            d.angle_vertex = transform.apply(d.angle_vertex);
+            d.leader_length *= transform.apply_rotation(Vector3::new(1.0, 0.0, 0.0)).length();
+        }
         Dimension::Angular2Ln(d) => {
             d.dimension_arc = transform.apply(d.dimension_arc);
             d.first_point = transform.apply(d.first_point);
@@ -1095,8 +1149,12 @@ pub(crate) fn transform_leader(e: &mut Leader, transform: &Transform) {
     for vertex in &mut e.vertices {
         *vertex = transform.apply(*vertex);
     }
-    e.block_offset = transform.apply(e.block_offset);
-    e.annotation_offset = transform.apply(e.annotation_offset);
+    // Offsets from the last vertex: they turn and scale, never move.
+    e.block_offset = transform.apply_rotation(e.block_offset);
+    e.annotation_offset = transform.apply_rotation(e.annotation_offset);
+    let scale_factor = transform.apply_rotation(Vector3::new(1.0, 0.0, 0.0)).length();
+    e.text_height *= scale_factor;
+    e.text_width *= scale_factor;
     e.horizontal_direction = transform.apply_rotation(e.horizontal_direction).normalize();
     e.normal = transform.apply_rotation(e.normal).normalize();
 }
@@ -1150,6 +1208,7 @@ pub(crate) fn transform_multileader(e: &mut MultiLeader, transform: &Transform) 
     e.dogleg_length *= scale_factor;
     e.context.arrowhead_size *= scale_factor;
     e.context.text_height *= scale_factor;
+    scale_inline_heights(&mut e.context.text_string, scale_factor);
     e.context.landing_gap *= scale_factor;
     e.context.text_width *= scale_factor;
     e.context.text_boundary_height *= scale_factor;
@@ -1163,11 +1222,26 @@ pub(crate) fn transform_multileader(e: &mut MultiLeader, transform: &Transform) 
 
 pub(crate) fn transform_mline(e: &mut MLine, transform: &Transform) {
     e.common.raw_record = None;
+    // The scale factor and the segment parameters are lengths in drawing
+    // units: a scale changes them with the points.
+    let scale_factor = transform
+        .apply_rotation(Vector3::new(1.0, 0.0, 0.0))
+        .length();
+    e.scale_factor *= scale_factor;
     e.start_point = transform.apply(e.start_point);
     for vertex in &mut e.vertices {
         vertex.position = transform.apply(vertex.position);
         vertex.direction = transform.apply_rotation(vertex.direction).normalize();
         vertex.miter = transform.apply_rotation(vertex.miter).normalize();
+        for segment in &mut vertex.segments {
+            for value in segment
+                .parameters
+                .iter_mut()
+                .chain(segment.area_fill_parameters.iter_mut())
+            {
+                *value *= scale_factor;
+            }
+        }
     }
     e.normal = transform.apply_rotation(e.normal).normalize();
 }
@@ -1412,6 +1486,15 @@ pub(crate) fn transform_ole2frame(e: &mut Ole2Frame, transform: &Transform) {
     e.common.raw_record = None;
     e.upper_left_corner = transform.apply(e.upper_left_corner);
     e.lower_right_corner = transform.apply(e.lower_right_corner);
+    if let crate::entities::OleFrameEnvelope::Geometry {
+        upper_right,
+        lower_left,
+        ..
+    } = &mut e.envelope
+    {
+        *upper_right = transform.apply(*upper_right);
+        *lower_left = transform.apply(*lower_left);
+    }
 }
 
 // ── PolygonMesh ──────────────────────────────────────────────────────────────
