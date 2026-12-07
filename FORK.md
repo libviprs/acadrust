@@ -1,6 +1,6 @@
 # libviprs/acadrust, what this fork carries on top of hakanaktt/acadrust
 
-`main` is `hakanaktt/acadrust` at 00aeef4d plus the patch and tests below, nothing else. Dependants pin
+`main` is `hakanaktt/acadrust` at cc68c441 plus the patch and tests below, nothing else. Dependants pin
 this repo by git revision (`rev = "..."` in `Cargo.toml`), never crates.io. Where upstream fixes something
 the fork also fixed, upstream's version wins. Anything that is not listed here is a bug in the fork.
 
