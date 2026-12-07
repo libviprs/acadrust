@@ -9,9 +9,5 @@ conformance/ifccad/**/blobs/* binary
 *.ctb binary
 *.stb binary
 
-# A CTB or STB is a binary container; text normalisation would corrupt it.
-*.ctb binary
-*.stb binary
-
 # The stroke font source is compared byte for byte with the encoder output.
 assets/fonts/*.shp text eol=lf

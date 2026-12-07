@@ -4,7 +4,7 @@
 //! boundaries hide triangles, edits change vertices and edges.
 
 use super::tin::{triangulate_in, Triangulation};
-use crate::classes::civil::{TinBoundaryType, TinBreaklineType, TinDefinition, TinLines, TinOperation};
+use crate::classes::civil::{TinBoundaryType, TinBreaklineType, TinCrossingElevation, TinDefinition, TinLines, TinOperation};
 use crate::types::{Vector2, Vector3};
 use std::collections::{HashMap, HashSet};
 
@@ -16,7 +16,12 @@ fn orient(a: Vector3, b: Vector3, c: Vector3) -> f64 {
 
 fn in_circle(a: Vector3, b: Vector3, c: Vector3, p: Vector3) -> bool {
     let (ax, ay, bx, by, cx, cy) = (a.x - p.x, a.y - p.y, b.x - p.x, b.y - p.y, c.x - p.x, c.y - p.y);
-    (ax * ax + ay * ay) * (bx * cy - cx * by) - (bx * bx + by * by) * (ax * cy - cx * ay) + (cx * cx + cy * cy) * (ax * by - bx * ay) > EPS
+    let term_a = (ax * ax + ay * ay) * (bx * cy - cx * by);
+    let term_b = (bx * bx + by * by) * (ax * cy - cx * ay);
+    let term_c = (cx * cx + cy * cy) * (ax * by - bx * ay);
+    // Treat cancellation at the determinant's own scale as a tie.
+    let tolerance = 16.0 * f64::EPSILON * (term_a.abs() + term_b.abs() + term_c.abs());
+    term_a - term_b + term_c > tolerance
 }
 
 fn same_plan(a: Vector3, b: Vector3) -> bool {
@@ -83,6 +88,8 @@ struct Mesh {
     edges: HashMap<(usize, usize), usize>,
     /// Triangles using each vertex.
     uses: Vec<u32>,
+    /// What a breakline crossing a fixed edge does.
+    crossing: TinCrossingElevation,
 }
 
 // ponytail: point location and the crossing searches of `force` and
@@ -90,7 +97,7 @@ struct Mesh {
 // step); a walk from a known triangle when that dominates.
 impl Mesh {
     fn new(vertices: Vec<Vector3>, triangles: Vec<[usize; 3]>) -> Self {
-        let mut mesh = Mesh { uses: vec![0; vertices.len()], vertices, triangles: Vec::new(), hidden: Vec::new(), fixed: HashSet::new(), clip: None, edges: HashMap::new() };
+        let mut mesh = Mesh { uses: vec![0; vertices.len()], vertices, triangles: Vec::new(), hidden: Vec::new(), fixed: HashSet::new(), clip: None, edges: HashMap::new(), crossing: TinCrossingElevation::UseNone };
         for tri in triangles {
             mesh.push(tri, false);
         }
@@ -329,6 +336,60 @@ impl Mesh {
         }
     }
 
+    /// [`Self::force`] for a breakline under the crossing policy: with a
+    /// policy other than `UseNone`, each fixed edge `a b` properly crosses
+    /// is split at the crossing by a vertex at the policy's elevation (the
+    /// fixed edge's, the breakline's or their average there), and the
+    /// breakline is forced through those vertices, so both constraints
+    /// survive and share the crossing vertex.
+    fn force_crossing(&mut self, a: usize, b: usize) {
+        if self.crossing == TinCrossingElevation::UseNone || a == b {
+            return self.force(a, b);
+        }
+        let (pa, pb) = (self.vertices[a], self.vertices[b]);
+        // An earlier line ending on this one (no proper crossing) takes this
+        // line's elevation there too under `UseLast`, as Civil 3D 2027 does
+        // (acadrust#982).
+        if self.crossing == TinCrossingElevation::UseLast {
+            let len2 = (pb.x - pa.x).powi(2) + (pb.y - pa.y).powi(2);
+            for m in 0..self.vertices.len() {
+                let pm = self.vertices[m];
+                if m != a && m != b && self.used(m) && self.fixed.iter().any(|&(u, v)| u == m || v == m) && on_segment(pa, pb, pm) {
+                    let t = ((pm.x - pa.x) * (pb.x - pa.x) + (pm.y - pa.y) * (pb.y - pa.y)) / len2;
+                    self.vertices[m].z = pa.z + (pb.z - pa.z) * t;
+                }
+            }
+        }
+        let mut hits: Vec<(f64, Vector3)> = self
+            .fixed
+            .iter()
+            .filter(|&&(u, v)| self.edges.contains_key(&(u, v)) || self.edges.contains_key(&(v, u)))
+            .filter_map(|&(u, v)| {
+                let (pu, pv) = (self.vertices[u], self.vertices[v]);
+                crosses(pa, pb, pu, pv).then(|| {
+                    let t = orient(pu, pv, pa) / (orient(pu, pv, pa) - orient(pu, pv, pb));
+                    let s = orient(pa, pb, pu) / (orient(pa, pb, pu) - orient(pa, pb, pv));
+                    let (new, old) = (pa.z + (pb.z - pa.z) * t, pu.z + (pv.z - pu.z) * s);
+                    let z = match self.crossing {
+                        TinCrossingElevation::UseFirst => old,
+                        TinCrossingElevation::UseAverage => (old + new) / 2.0,
+                        _ => new,
+                    };
+                    (t, Vector3::new(pa.x + (pb.x - pa.x) * t, pa.y + (pb.y - pa.y) * t, z))
+                })
+            })
+            .collect();
+        hits.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut ids = vec![a];
+        for (_, p) in hits {
+            ids.extend(self.insert(p, true));
+        }
+        ids.push(b);
+        for w in ids.windows(2) {
+            self.force(w[0], w[1]);
+        }
+    }
+
     /// Elevation of the drawn surface at `p` (plan), from the triangle holding it.
     fn elevation(&self, p: Vector2) -> Option<f64> {
         let q = Vector3::new(p.x, p.y, 0.0);
@@ -397,24 +458,35 @@ impl Mesh {
                     }
                 }
                 _ => {
-                    let line = &weed(line, lines.weeding_distance, lines.weeding_angle);
-                    for (k, p) in line.iter().enumerate() {
-                        if k > 0 && lines.maximum_distance > 0.0 {
-                            let q = line[k - 1];
-                            let n = ((((p.x - q.x).powi(2) + (p.y - q.y).powi(2)).sqrt() / lines.maximum_distance).ceil() as usize).max(1);
-                            for s in 1..n {
-                                let t = s as f64 / n as f64;
-                                let at = Vector3::new(q.x + (p.x - q.x) * t, q.y + (p.y - q.y) * t, q.z + (p.z - q.z) * t);
-                                // A supplementing point on a vertex leaves it as it is.
-                                ids.extend(self.vertex_at(at).or_else(|| self.insert(at, false)));
-                            }
+                    // Civil measures Standard breakline spans in 3D (#996).
+                    let spatial = matches!(kind, Some(TinBreaklineType::Standard));
+                    let stations = if spatial
+                        && lines.maximum_distance > 0.0
+                        && lines.weeding_distance > 0.0
+                    {
+                        // Civil weeds the authored and supplemental stations together.
+                        let supplied = supplement(line, lines.maximum_distance, spatial);
+                        weed_by(&supplied, lines.weeding_distance, lines.weeding_angle, spatial, |station| station.0)
+                    } else {
+                        let retained = weed(line, lines.weeding_distance, lines.weeding_angle, spatial);
+                        supplement(&retained, lines.maximum_distance, spatial)
+                    };
+                    for (point, supplied) in stations {
+                        if supplied {
+                            // A supplementing point on a vertex leaves it as it is.
+                            ids.extend(self.vertex_at(point).or_else(|| self.insert(point, false)));
+                        } else {
+                            ids.extend(self.insert(point, false));
                         }
-                        ids.extend(self.insert(*p, false));
                     }
                 }
             }
             for w in ids.windows(2) {
-                self.force(w[0], w[1]);
+                if kind.is_some() {
+                    self.force_crossing(w[0], w[1]);
+                } else {
+                    self.force(w[0], w[1]);
+                }
             }
         }
     }
@@ -435,7 +507,13 @@ impl Mesh {
             for t in 0..self.triangles.len() {
                 let tri = self.triangles[t].map(|v| self.vertices[v]);
                 let centre = Vector3::new((tri[0].x + tri[1].x + tri[2].x) / 3.0, (tri[0].y + tri[1].y + tri[2].y) / 3.0, 0.0);
-                let all_in = tri.iter().all(|p| inside(&polygon, *p) || polygon.iter().any(|q| same_plan(*q, *p)));
+                let all_in = tri.iter().all(|&p| {
+                    inside(&polygon, p) || polygon.iter().enumerate().any(|(i, &a)| {
+                        same_plan(a, p)
+                            || (boundary_type == TinBoundaryType::Outer && !non_destructive
+                                && on_segment(a, polygon[(i + 1) % polygon.len()], p))
+                    })
+                });
                 let any_in = inside(&polygon, centre);
                 match boundary_type {
                     TinBoundaryType::Outer => self.hidden[t] |= if non_destructive { !any_in } else { !all_in },
@@ -533,6 +611,34 @@ impl Mesh {
         self.insert(p, false)
     }
 
+    /// Pastes surfaces on (their drawn triangles, in order): the overlay of
+    /// the mesh's drawn triangles and the pasted ones, each winning over the
+    /// ones before it wherever it is (`merge::overlay`, keep new, with its
+    /// 1 mm wall at the pasted edge), becomes the mesh, spanning `extent` (every
+    /// position the definitions bring in). Its edges are fixed, so later
+    /// definitions split the pasted triangles rather than flip them, and
+    /// the pasted outline stays. `None` when the overlay is refused.
+    fn paste(&mut self, pasted: &[&[[Vector3; 3]]], extent: &[Vector3], unit: f64) -> Option<()> {
+        let base: Vec<[Vector3; 3]> = self.triangles.iter().zip(&self.hidden).filter(|(t, h)| !**h && t.iter().all(|v| *v >= 4)).map(|(t, _)| t.map(|v| self.vertices[v])).collect();
+        let mut sources = if base.is_empty() { Vec::new() } else { vec![base] };
+        sources.extend(pasted.iter().map(|p| p.to_vec()));
+        let (vertices, triangles, hidden) = super::merge::overlay(&sources, super::merge::MergeKeep::Last, unit).ok()?;
+        let (tin, hidden) = super::tin::triangulation_within(&vertices, &triangles, &hidden, extent).ok()?;
+        let mut mesh = Mesh::new(tin.vertices, Vec::new());
+        for (tri, h) in tin.triangles.into_iter().zip(hidden) {
+            if tri.iter().all(|v| *v >= 4) {
+                for k in 0..3 {
+                    mesh.fixed.insert(key(tri[k], tri[(k + 1) % 3]));
+                }
+            }
+            mesh.push(tri, h);
+        }
+        mesh.crossing = self.crossing;
+        mesh.clip = self.clip.take();
+        *self = mesh;
+        Some(())
+    }
+
     fn apply(&mut self, operation: &TinOperation) {
         match operation {
             TinOperation::AddPoints(points) | TinOperation::DrawingObjects { object_type: 0, points, .. } => {
@@ -606,6 +712,27 @@ impl Mesh {
     }
 }
 
+/// Add evenly spaced plan stations along the original segments. Keep their
+/// provenance because a supplemental vertex never overwrites an existing one.
+fn supplement(line: &[Vector3], maximum_distance: f64, spatial: bool) -> Vec<(Vector3, bool)> {
+    let mut stations = Vec::with_capacity(line.len());
+    for (index, &point) in line.iter().enumerate() {
+        if index > 0 && maximum_distance > 0.0 {
+            let previous = line[index - 1];
+            let delta = point - previous;
+            let plan = delta.x.hypot(delta.y);
+            let length = if spatial { plan.hypot(delta.z) } else { plan };
+            let segments = ((length / maximum_distance).ceil() as usize).max(1);
+            for step in 1..segments {
+                let proportion = step as f64 / segments as f64;
+                stations.push((previous + delta * proportion, true));
+            }
+        }
+        stations.push((point, false));
+    }
+    stations
+}
+
 /// The triangulation of `definitions` (the four bounding corners first,
 /// then the vertices in use) and the hidden flag of each triangle.
 /// Weeding of a breakline: an inner vertex goes when the two segments
@@ -613,29 +740,33 @@ impl Mesh {
 /// `distance` and the chord replacing them misses it, seen from either
 /// end, by less than `angle` degrees. Measured against Civil 3D 2027
 /// (acadrust#895): the thresholds of its sweep fall exactly there.
-fn weed(line: &[Vector3], distance: f64, angle: f64) -> Vec<Vector3> {
-    let plan = |a: Vector3, b: Vector3| (b.x - a.x).hypot(b.y - a.y);
+fn weed(line: &[Vector3], distance: f64, angle: f64, spatial: bool) -> Vec<Vector3> {
+    weed_by(line, distance, angle, spatial, |point| point)
+}
+
+fn weed_by<T: Copy>(line: &[T], distance: f64, angle: f64, spatial: bool, point: impl Fn(T) -> Vector3) -> Vec<T> {
+    let length = |a: Vector3, b: Vector3| {
+        let plan = (b.x - a.x).hypot(b.y - a.y);
+        if spatial { plan.hypot(b.z - a.z) } else { plan }
+    };
     // Angle at `a` between the directions to `b` and to `c`, in degrees.
     let apart = |a: Vector3, b: Vector3, c: Vector3| {
         let turn = (c.y - a.y).atan2(c.x - a.x) - (b.y - a.y).atan2(b.x - a.x);
         turn.sin().atan2(turn.cos()).abs().to_degrees()
     };
-    let mut kept: Vec<Vector3> = Vec::with_capacity(line.len());
-    for (k, v) in line.iter().copied().enumerate() {
+    let mut kept: Vec<T> = Vec::with_capacity(line.len());
+    for (k, station) in line.iter().copied().enumerate() {
+        let v = point(station);
         if let (Some(&a), Some(&b)) = (kept.last(), line.get(k + 1)) {
-            if plan(a, v) + plan(v, b) < distance {
+            let (a, b) = (point(a), point(b));
+            if length(a, v) + length(v, b) < distance {
                 let redundant = if angle == 0.0 {
-                    // Civil still weeds straight 3D stations at zero angle.
-                    // A plan-collinear elevation kink must remain a breakline control.
+                    // Civil treats the turn as zero when the normalized dot product
+                    // rounds to one. Use XYZ so a meaningful elevation kink still stays.
                     let before = v - a;
                     let after = b - v;
-                    // At survey coordinates the source XYZ values already
-                    // carry rounding at their original coordinate scale.
-                    let coordinate_scale = |p: Vector3| p.x.abs().max(p.y.abs()).max(p.z.abs());
-                    let scale = coordinate_scale(a).max(coordinate_scale(v)).max(coordinate_scale(b));
-                    let roundoff = 4.0 * f64::EPSILON * scale;
-                    before.dot(&after) > 0.0
-                        && before.cross(&after).length() <= roundoff * (b - a).length()
+                    let dot = before.dot(&after);
+                    dot > 0.0 && dot >= before.length() * after.length()
                 } else {
                     apart(a, b, v).max(apart(b, a, v)) < angle
                 };
@@ -644,15 +775,35 @@ fn weed(line: &[Vector3], distance: f64, angle: f64) -> Vec<Vector3> {
                 }
             }
         }
-        kept.push(v);
+        kept.push(station);
     }
     kept
 }
 
 pub(super) fn build(definitions: &[TinDefinition]) -> Option<(Triangulation, Vec<bool>)> {
+    build_with(definitions, TinCrossingElevation::UseNone)
+}
+
+/// [`build`] with breaklines crossing fixed edges under `crossing`.
+pub(super) fn build_with(definitions: &[TinDefinition], crossing: TinCrossingElevation) -> Option<(Triangulation, Vec<bool>)> {
+    build_pasting(definitions, crossing, &[], 1.0)
+}
+
+/// [`build_with`] with each paste definition's surface: `pasted` holds,
+/// per definition, the drawn triangles of the surfaces it pastes in order
+/// (one surface, or a composite's members; none for the other definitions,
+/// and a paste without any changes nothing), `unit` the metres per drawing
+/// unit (the wall at a pasted edge is 1 mm). Consecutive pastes are one
+/// overlay, so a stack of surfaces is cut once, from the surfaces
+/// themselves.
+pub(super) fn build_pasting(definitions: &[TinDefinition], crossing: TinCrossingElevation, pasted: &[Vec<Vec<[Vector3; 3]>>], unit: f64) -> Option<(Triangulation, Vec<bool>)> {
+    let pasted_at = |i: usize| pasted.get(i).filter(|p| p.iter().any(|s| !s.is_empty()) && matches!(definitions[i].operation, TinOperation::PasteSurface));
     // Every position a definition brings in spans the corners.
     let mut all: Vec<Vector3> = Vec::new();
-    for d in definitions {
+    for (i, d) in definitions.iter().enumerate() {
+        if let Some(p) = pasted_at(i) {
+            all.extend(p.iter().flatten().flatten());
+        }
         match &d.operation {
             TinOperation::AddPoints(p) | TinOperation::DrawingObjects { points: p, .. } => all.extend(p),
             TinOperation::AddVertex(p) => all.push(*p),
@@ -697,8 +848,20 @@ pub(super) fn build(definitions: &[TinDefinition]) -> Option<(Triangulation, Vec
         c.z = if k < 2 { low } else { high };
     }
     let mut mesh = Mesh::new(vertices, start.triangles);
-    for d in &definitions[usize::from(!seed.is_empty())..] {
-        mesh.apply(&d.operation);
+    mesh.crossing = crossing;
+    let mut i = usize::from(!seed.is_empty());
+    while i < definitions.len() {
+        let mut run: Vec<&[[Vector3; 3]]> = Vec::new();
+        while let Some(p) = pasted_at(i) {
+            run.extend(p.iter().filter(|s| !s.is_empty()).map(|s| s.as_slice()));
+            i += 1;
+        }
+        if run.is_empty() {
+            mesh.apply(&definitions[i].operation);
+            i += 1;
+        } else {
+            mesh.paste(&run, &all, unit)?;
+        }
     }
     // Keep the corners and the vertices in use, in order.
     let used: HashSet<usize> = mesh.triangles.iter().flatten().copied().collect();
@@ -734,6 +897,89 @@ mod tests {
     }
 
     use super::*;
+
+    /// acadrust#979: the translated 45-degree wall has two nearly cocircular
+    /// panels. For these source orders Civil 3D 2027 reports 6 ft at both
+    /// midpoints. The old absolute predicate misses the second diagonal.
+    #[test]
+    fn translated_narrow_wall_preserves_native_midpoint_heights() {
+        let (sin, cos) = (45_f64 * std::f64::consts::PI / 180.0).sin_cos();
+        let point = |x, y, z| Vector3::new(
+            500000.0 + cos * x - sin * y,
+            1500000.0 + sin * x + cos * y,
+            z,
+        );
+        let def = |operation| TinDefinition {
+            operation,
+            id: [0; 16],
+            texts: Vec::new(),
+            sources: Vec::new(),
+        };
+        for (reverse_toe, reverse_top, top_first) in [
+            (false, false, true),
+            (false, true, false),
+            (false, true, true),
+            (true, true, false),
+        ] {
+            let mut toe = vec![point(0.0, 0.0, 2.0), point(4.0, 0.0, 0.0), point(8.0, 0.0, 2.0)];
+            let mut top = vec![point(0.0, 0.01, 10.0), point(4.0, 0.01, 10.0), point(8.0, 0.01, 10.0)];
+            if reverse_toe {
+                toe.reverse();
+            }
+            if reverse_top {
+                top.reverse();
+            }
+            let support = vec![point(-2.0, -2.0, 2.0), point(10.0, -2.0, 2.0), point(10.0, 2.0, 10.0), point(-2.0, 2.0, 10.0)];
+            let (tin, hidden) = build(&[
+                def(TinOperation::AddPoints(support)),
+                def(TinOperation::Breaklines(TinBreaklineType::Standard, TinLines {
+                    objects: 0,
+                    polylines: if top_first { vec![top, toe] } else { vec![toe, top] },
+                    mid_ordinate: 0.1,
+                    maximum_distance: 5.0,
+                    weeding_distance: 5.0,
+                    weeding_angle: 0.0,
+                })),
+            ]).unwrap();
+            let faces = tin.triangles.iter().zip(&hidden).filter(|(_, hidden)| !**hidden);
+            assert_eq!(faces.clone().count(), 14);
+            for x in [2.0, 6.0] {
+                let at = point(x, 0.005, 0.0);
+                let z = faces.clone().find_map(|(face, _)| {
+                    let [a, b, c] = face.map(|i| tin.vertices[i]);
+                    let area = orient(a, b, c);
+                    let weights = [orient(b, c, at) / area, orient(c, a, at) / area, orient(a, b, at) / area];
+                    weights.iter().all(|weight| *weight >= -1e-8)
+                        .then_some(a.z * weights[0] + b.z * weights[1] + c.z * weights[2])
+                }).expect("sample is inside a visible triangle");
+                assert!((z - 6.0).abs() < 1e-6, "toe reversed {reverse_toe}, top reversed {reverse_top}, top first {top_first}, x={x}: {z}");
+            }
+        }
+    }
+
+    #[test]
+    fn destructive_outer_keeps_faces_on_pre_noded_boundary_edges() {
+        let v = Vector3::new;
+        let def = |operation| TinDefinition { operation, id: [0; 16], texts: vec![], sources: vec![] };
+        let ring = vec![v(0.0, 0.0, 10.0), v(4.0, 0.0, 10.0),
+                        v(4.0, 4.0, 10.0), v(0.0, 4.0, 10.0)];
+        let points = (0..=4).flat_map(|x| (0..=4).map(move |y| v(x.into(), y.into(), 10.0))).collect();
+        let (tin, hidden) = build(&[
+            def(TinOperation::AddPoints(points)),
+            def(TinOperation::Boundary {
+                boundary_type: TinBoundaryType::Outer,
+                non_destructive: false,
+                lines: TinLines { objects: 0, polylines: vec![ring], mid_ordinate: 1.0,
+                    maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0 },
+            }),
+        ]).unwrap();
+        let area = tin.triangles.iter().zip(hidden).filter(|(_, hidden)| !hidden)
+            .map(|(face, _)| {
+                let [a, b, c] = face.map(|i| tin.vertices[i]);
+                orient(a, b, c).abs() / 2.0
+            }).sum::<f64>();
+        assert!((area - 16.0).abs() < 1e-9, "expected 16 square units, got {area}");
+    }
 
     /// acadrust#896: a vertex of the second line 0.000075 off the first
     /// line's short edge splits it, so both its edges are kept; 0.0002 off
@@ -798,7 +1044,7 @@ mod tests {
             (100.0, 90.0, 2),
             (0.0, 90.0, 4),
         ] {
-            assert_eq!(weed(&line, distance, angle).len(), kept, "{distance} {angle}");
+            assert_eq!(weed(&line, distance, angle, true).len(), kept, "{distance} {angle}");
         }
     }
 
@@ -846,6 +1092,27 @@ mod tests {
         }
     }
 
+    // Civil 3D, standard breakline, 5 ft weeding and no supplementation.
+    #[test]
+    fn zero_angle_weeding_removes_a_nearly_straight_local_station() {
+        let line = [
+            Vector3::new(0.0, 0.0, 10.0),
+            Vector3::new(1.23, -1e-8, 10.0),
+            Vector3::new(2.7, 0.0, 10.0),
+        ];
+        assert_eq!(weed(&line, 5.0, 0.0, true), [line[0], line[2]]);
+    }
+
+    #[test]
+    fn zero_angle_weeding_retains_a_nearly_straight_survey_station() {
+        let line = [
+            Vector3::new(500_000.0, 1_500_000.0, 10.0),
+            Vector3::new(500_001.114_758_578_5, 1_500_000.519_820_461, 10.0),
+            Vector3::new(500_002.447_031_025, 1_500_001.141_069_306_8, 10.0),
+        ];
+        assert_eq!(weed(&line, 5.0, 0.0, true), line);
+    }
+
     #[test]
     fn zero_angle_weeding_handles_survey_coordinate_roundoff() {
         let (sin, cos) = 0.41_f64.sin_cos();
@@ -862,8 +1129,79 @@ mod tests {
             let line = [
                 world(0.0, 0.0, 10.0), b, world(2.0, 0.0, elevations[1]), world(12.0, 0.0, elevations[2]),
             ];
-            assert_eq!(weed(&line, 5.0, 0.0).contains(&b), kept, "{name}");
+            assert_eq!(weed(&line, 5.0, 0.0, true).contains(&b), kept, "{name}");
         }
+    }
+
+    /// acadrust#977: two crossing standard breaklines over four support
+    /// points, measured against Civil 3D 2027 at (0, 0) and along the
+    /// later (grade) line at (0, 0.25): `UseNone` keeps the road, the
+    /// others share a crossing vertex at the policy's elevation; reversed,
+    /// `UseLast` takes the road's.
+    #[test]
+    fn crossing_breaklines_follow_the_elevation_policy() {
+        let v = Vector3::new;
+        let def = |operation| TinDefinition { operation, id: [0; 16], texts: Vec::new(), sources: Vec::new() };
+        let line = |a: Vector3, b: Vector3| def(TinOperation::Breaklines(TinBreaklineType::Standard, TinLines { objects: 0, polylines: vec![vec![a, b]], mid_ordinate: 0.1, maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0 }));
+        let road = line(v(-3.0, 0.0, 0.0), v(3.0, 0.0, 0.0));
+        let grade = line(v(0.0, -3.0, 1.0), v(0.0, 3.0, 1.0));
+        let support = def(TinOperation::AddPoints(vec![v(-4.0, -4.0, 0.0), v(4.0, -4.0, 0.0), v(4.0, 4.0, 0.0), v(-4.0, 4.0, 0.0)]));
+        let z_at = |tin: &Triangulation, hidden: &[bool], x: f64, y: f64| {
+            let q = v(x, y, 0.0);
+            tin.triangles.iter().zip(hidden).filter(|(_, h)| !**h).find_map(|(t, _)| {
+                let [a, b, c] = t.map(|i| tin.vertices[i]);
+                let area = orient(a, b, c);
+                let (wa, wb) = (orient(b, c, q) / area, orient(c, a, q) / area);
+                let wc = 1.0 - wa - wb;
+                (wa >= -1e-12 && wb >= -1e-12 && wc >= -1e-12).then(|| wa * a.z + wb * b.z + wc * c.z)
+            }).unwrap()
+        };
+        let cases = [
+            (TinCrossingElevation::UseNone, false, 0.0, 1.0 / 12.0, None),
+            (TinCrossingElevation::UseLast, false, 1.0, 1.0, Some(1.0)),
+            (TinCrossingElevation::UseAverage, false, 0.5, 0.5416666666666666, Some(0.5)),
+            (TinCrossingElevation::UseFirst, false, 0.0, 1.0 / 12.0, Some(0.0)),
+            (TinCrossingElevation::UseLast, true, 0.0, 0.0, Some(0.0)),
+        ];
+        for (policy, reversed, at_origin, along, vertex) in cases {
+            let defs = if reversed { [support.clone(), grade.clone(), road.clone()] } else { [support.clone(), road.clone(), grade.clone()] };
+            let (tin, hidden) = build_with(&defs, policy).unwrap();
+            let name = format!("{policy:?} reversed={reversed}");
+            assert!((z_at(&tin, &hidden, 0.0, 0.0) - at_origin).abs() < 1e-9, "{name}");
+            if !reversed {
+                assert!((z_at(&tin, &hidden, 0.0, 0.25) - along).abs() < 1e-9, "{name}");
+            }
+            let crossing = tin.vertices.iter().find(|p| p.x.abs() < 1e-12 && p.y.abs() < 1e-12);
+            assert_eq!(crossing.map(|p| p.z), vertex, "{name}");
+        }
+    }
+
+    /// acadrust#982: the earlier (graded) line ends on the later (road)
+    /// line. Civil 3D 2027 under `UseLast` gives the shared endpoint the
+    /// road's elevation: 0 there, 1/12 at (0, 0.25), 0 at (0, -0.25).
+    #[test]
+    fn use_last_takes_the_later_line_at_an_earlier_endpoint_on_it() {
+        let v = Vector3::new;
+        let def = |operation| TinDefinition { operation, id: [0; 16], texts: Vec::new(), sources: Vec::new() };
+        let line = |a: Vector3, b: Vector3| def(TinOperation::Breaklines(TinBreaklineType::Standard, TinLines { objects: 0, polylines: vec![vec![a, b]], mid_ordinate: 0.1, maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0 }));
+        let support = def(TinOperation::AddPoints(vec![v(-4.0, -3.0, 0.0), v(4.0, -3.0, 0.0), v(4.0, -1.0, 0.0), v(-4.0, -1.0, 0.0)]));
+        let grade = line(v(0.0, 0.0, 1.0), v(0.0, 3.0, 1.0));
+        let road = line(v(-3.0, 0.0, 0.0), v(3.0, 0.0, 0.0));
+        let (tin, hidden) = build_with(&[support, grade, road], TinCrossingElevation::UseLast).unwrap();
+        let z_at = |x: f64, y: f64| {
+            let q = v(x, y, 0.0);
+            tin.triangles.iter().zip(&hidden).filter(|(_, h)| !**h).find_map(|(t, _)| {
+                let [a, b, c] = t.map(|i| tin.vertices[i]);
+                let area = orient(a, b, c);
+                let (wa, wb) = (orient(b, c, q) / area, orient(c, a, q) / area);
+                let wc = 1.0 - wa - wb;
+                (wa >= -1e-12 && wb >= -1e-12 && wc >= -1e-12).then(|| wa * a.z + wb * b.z + wc * c.z)
+            }).unwrap()
+        };
+        assert!(z_at(0.0, 0.0).abs() < 1e-9, "{}", z_at(0.0, 0.0));
+        assert!((z_at(0.0, 0.25) - 1.0 / 12.0).abs() < 1e-9, "{}", z_at(0.0, 0.25));
+        assert!(z_at(0.0, -0.25).abs() < 1e-9, "{}", z_at(0.0, -0.25));
+        assert_eq!(hidden.iter().filter(|h| !**h).count(), 7);
     }
 
     #[test]
@@ -918,5 +1256,98 @@ mod tests {
 
         assert!(mesh.vertex_at(start).is_some());
         assert!(mesh.vertex_at(end).is_some());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn civil_standard_breakline_supplements_before_weeding() {
+    let point = |x, y| Vector3::new(x, y, 10.0);
+    let definition = |operation| TinDefinition { operation, id: [0; 16], texts: vec![], sources: vec![] };
+    for (maximum_distance, expected) in [
+        (5.0, vec![-1.36, 3.61, 7.22]),
+        (2.0, vec![-1.36, 3.61, 7.22]),
+    ] {
+        let (mesh, hidden) = build(&[
+            definition(TinOperation::AddPoints(vec![
+                point(-5.0, -1.0), point(8.6, -1.0), point(8.6, 1.0), point(-5.0, 1.0),
+            ])),
+            definition(TinOperation::Breaklines(TinBreaklineType::Standard, TinLines {
+                objects: 0,
+                polylines: vec![vec![point(-1.36, 0.0), point(0.0, 0.0), point(7.22, 0.0)]],
+                mid_ordinate: 0.1,
+                maximum_distance,
+                weeding_distance: 5.0,
+                weeding_angle: 0.0,
+            })),
+        ]).unwrap();
+        let mut retained: Vec<_> = mesh.triangles.iter().zip(hidden)
+            .filter(|(_, hidden)| !hidden)
+            .flat_map(|(triangle, _)| triangle.map(|index| mesh.vertices[index]))
+            .filter(|point| point.y == 0.0)
+            .map(|point| point.x)
+            .collect();
+        retained.sort_by(f64::total_cmp);
+        retained.dedup();
+        assert_eq!(retained, expected, "maximum distance {maximum_distance}");
+    }
+}
+#[cfg(test)]
+mod standard_spatial_distance_tests {
+    use super::*;
+
+    fn stations(line: Vec<Vector3>, maximum_distance: f64, weeding_distance: f64, weeding_angle: f64) -> Vec<f64> {
+        let point = Vector3::new;
+        let def = |operation| TinDefinition {
+            operation,
+            id: [0; 16],
+            texts: vec![],
+            sources: vec![],
+        };
+        let (mesh, hidden) = build(&[
+            def(TinOperation::AddPoints(vec![
+                point(-2.0, -2.0, 10.0),
+                point(10.0, -2.0, 10.0),
+                point(10.0, 2.0, 10.0),
+                point(-2.0, 2.0, 10.0),
+            ])),
+            def(TinOperation::Breaklines(TinBreaklineType::Standard, TinLines {
+                objects: 0,
+                polylines: vec![line],
+                mid_ordinate: 0.1,
+                maximum_distance,
+                weeding_distance,
+                weeding_angle,
+            })),
+        ]).unwrap();
+        let mut xs: Vec<_> = mesh.triangles.iter().zip(hidden)
+            .filter(|(_, hidden)| !hidden)
+            .flat_map(|(triangle, _)| triangle.map(|i| mesh.vertices[i]))
+            .filter(|p| p.y == 0.0)
+            .map(|p| p.x)
+            .collect();
+        xs.sort_by(f64::total_cmp);
+        xs.dedup();
+        xs
+    }
+
+    #[test]
+    fn supplements_a_span_longer_in_3d_than_in_plan() {
+        let point = Vector3::new;
+        let sloped = vec![point(0.0, 0.0, 10.0), point(4.99, 0.0, 10.3992)];
+        let flat = vec![point(0.0, 0.0, 10.0), point(4.99, 0.0, 10.0)];
+        assert_eq!(stations(sloped, 5.0, 0.0, 0.0), [0.0, 2.495, 4.99]);
+        assert_eq!(stations(flat, 5.0, 0.0, 0.0), [0.0, 4.99]);
+    }
+
+    #[test]
+    fn weeds_by_spatial_distance_at_zero_and_nonzero_angle() {
+        let point = Vector3::new;
+        let sloped = vec![point(0.0, 0.0, 10.0), point(2.495, 0.0, 10.1996), point(4.99, 0.0, 10.3992)];
+        let flat = vec![point(0.0, 0.0, 10.0), point(2.495, 0.0, 10.0), point(4.99, 0.0, 10.0)];
+        for angle in [0.0, 15.0] {
+            assert_eq!(stations(sloped.clone(), 0.0, 5.0, angle), [0.0, 2.495, 4.99]);
+            assert_eq!(stations(flat.clone(), 0.0, 5.0, angle), [0.0, 4.99]);
+        }
     }
 }
