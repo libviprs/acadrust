@@ -268,6 +268,9 @@ struct CompoundDecoder<'a> {
     mini_fat: Vec<u32>,
     mini_stream: Vec<u8>,
     directory: Vec<DirectoryEntry>,
+    /// Bytes of stream data left to hand out, across all streams. It starts at
+    /// the blob length, so entries sharing one chain can't each keep a copy.
+    budget: std::cell::Cell<usize>,
 }
 
 impl CompoundFile {
@@ -419,6 +422,7 @@ impl<'a> CompoundDecoder<'a> {
             mini_fat,
             mini_stream,
             directory,
+            budget: std::cell::Cell::new(data.len()),
         })
     }
 
@@ -531,7 +535,7 @@ impl<'a> CompoundDecoder<'a> {
     }
 
     fn stream_data(&self, entry: &DirectoryEntry) -> Vec<u8> {
-        let size = entry.size as usize;
+        let size = (entry.size as usize).min(self.budget.get());
         if size == 0 {
             return Vec::new();
         }
@@ -556,6 +560,7 @@ impl<'a> CompoundDecoder<'a> {
             })
         };
         output.truncate(size);
+        self.budget.set(self.budget.get() - output.len());
         output
     }
 }
