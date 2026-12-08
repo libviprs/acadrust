@@ -1088,9 +1088,37 @@ back is the station the equations before give at the raw station (80 then
 1070 for 1000 ahead from 80, AS04). One more text per speed, two per
 equation. `add_design_speeds(doc, alignment, &[(station, speed)])` and
 `add_station_equations(doc, alignment, &[(raw, ahead, increasing)])`
-write the alignment again with them (equations after its last one); the
-application lists and edits them (E-SE1: AUDIT 0, both lists as written,
-a speed and an equation added on top).
+write the alignment again with them; the application lists and edits them
+(E-SE1: AUDIT 0, both lists as written, a speed and an equation added on
+top).
+
+### Adding a sub-row to an existing alignment
+
+`add_alignment_design_speed_row(doc, alignment, station, speed)` and
+`add_alignment_station_equation(doc, alignment, raw, ahead, increasing)`
+add one row to an alignment that already has them — one the application
+wrote as much as one this crate wrote. The record is rewritten with the
+row and its anchor, and every curve element's head design speed (the `BD`
+after the element's two flag bits) is written as the speed in effect at
+the element's end: the last speed row at or before that station, present
+flag set; an element no row reaches keeps the flag clear and `BD -1`.
+This is the application's own stored form: adding a speed row to a
+captured alignment and the application's own edit of the same alignment
+differ only in the row identifiers, the keys' stamp fingerprint (which
+the application refreshes on every definition edit) and the last bits of
+the recomputed anchor geometry (2026-12-07 captures). An equation that
+joins before later ones recomputes the stations back they store, as the
+application's own out-of-order insert does; the backs of a
+`station back` chain are derived again over the merged table. Refused:
+an equation at either end of the alignment (the anchor placement and the
+display station it would give the run are forms this crate does not
+write) and two equations at one raw station. An alignment qualifies when
+a zero-item rewrite of it re-encodes bit for bit — the rewrite checks
+that first and refuses by name what it cannot reproduce.
+
+`add_offset_alignment` takes an application-written parent on the same
+terms: the parent's record gains the range-end anchors (kind 6) the
+child's offset block names.
 
 ### Superelevation
 
@@ -1213,6 +1241,50 @@ to 45-label minor groups, geometry point groups with their property and
 index keys, Parcel-1A's flipped end labels with a type 3 override in the
 label's own property set) rebuild through the writer bit for bit: every
 main stream equals the oracle's.
+
+### Editing an existing alignment label group
+
+`set_alignment_label_group(doc, group, update)` rewrites the labels of
+an existing station, minor station or geometry point group — the
+application's edits of such a group (the Properties-palette toggles,
+text overrides and drags, the increment and range): which labels the
+group places (the rows), each label's overrides, the settings' words and
+doubles, the band range and the kind's tail. The record is qualified
+first — it must decode through the lossless label grammar (`LabelGroupRecord`)
+and re-encode bit for bit, its class run must be the kind's own (a
+station group's range and increment, a geometry point group's kinds), its
+settings must name the kind's label set and its reference list a label
+group's — and the rewrite keeps the record's own header words, residual
+tag bytes, settings keys, stagger and class texts, and its handle,
+owner, layer, graphic data, alignment and label style references (a
+minor station group's sibling tail carried); only the labels, the mapped
+settings and the class run are written from `update`.
+
+A label's edits are its override blocks, in the shape the application
+records (the 2026-12-07 captures, the ladder under `stage1..stage6`):
+`{set C0 0C, id 0x0C, a byte}` is the label's visibility (0 hidden, 1
+shown), `{C0 0C, id 0x02, a type 9 point}` its dragged offset,
+`{C0 0C, id 0x2C, type 24, text}` beside `{C0 0C, id 0x2A, a byte}` its
+text override — the text as recorded, its property ids numeric and its
+trailing zero carried. Each block is `words (0, 0), 2 bits 00,
+RC 8 x property count`; an edited label carries one override whose
+blocks are its edited states. An increment or range change re-lays the
+rows — the marks kept at the range's own ends (an automatic range is
+flags `111` with zero start/end, a fixed one `100` with the stations)
+— and the rows are the typed input: the application lays them (an
+increment edit of the captured group re-laid it end mark first); the
+saved increment is the label set's, not the create call's. Refused with
+named errors: the qualification failures above and every out-of-form
+input of the create writer (an empty label list, a range wider than 3
+bits, a tail that does not match the kind, and a third settings double
+other than 0.0 — it sits where the recorded settings' stagger reads).
+
+Captured against Civil 3D 2027 with staged edits on a scratch drawing's
+application-generated station group: every captured record (four groups
+across the ladder's seven stages) decodes and re-encodes bit for bit,
+and each one-edit update equals the application's own edited record in
+every decoded field — the toggle, the text override, the increment
+re-lay, the fixed range and the drag.
 
 ### Offset alignments
 
@@ -1435,6 +1507,59 @@ recovery, AUDIT 0 errors, every definition listed in order; the
 application's rebuild of it differs in five triangles of the deleted
 vertex's hole (not convex there).
 
+### Updating a surface's definitions (the surface editor)
+
+`add_tin_surface_boundary(doc, surface, boundary_type, non_destructive,
+lines, mid_ordinate, name)`, `add_tin_surface_breakline(doc, surface,
+kind, lines, mid_ordinate, maximum_distance, weeding_distance,
+weeding_angle, name)` and `add_tin_surface_point_file(doc, surface,
+path, format, points, file_time, options)` append one definition to an
+existing TIN surface's record — the application's surface-editor edit
+(the Boundaries/Breaklines/Point files tabs of the surface editor,
+E-188). The boundary and the breaklines run along lines, 2D/3D polylines
+or feature lines already in the drawing, which the operation links as
+its sources (the application's recorded form: the operation holds no
+polyline of its own); the point file keeps the file's path (its text),
+the drawing's point-file format object (its source) and the file's date
+as a FILETIME, and takes the file's parsed points to rebuild the mesh
+with (the operation stores only the reference; the application adds the
+points when it rebuilds the surface, and this crate cannot read the
+file).
+
+The record keeps its handle, common fields, name, description, style,
+layer, identifier and the definitions before it — identifiers included,
+as the application's edits do — and its auto-rebuild flag; the stored
+triangulation is rebuilt (`rebuild`) and the record rewritten. The
+appended operations are written the way the application records them
+after the rebuild it runs on every edit: flags 9 with the source linked
+(0x04 clear — set, the same stored mesh opens as out of date). Captured
+against Civil 3D 2027 (a staged edit: the surface saved after every
+edit, the appended operation's bits compared per stage): the boundary,
+breakline and point-file operations re-encode the application's
+recorded form bit for bit, the identifier apart (a fresh one per edit,
+as the application's own).
+
+Refused, with nothing changed: the entity is not a TIN surface; its
+definitions do not read (a surface without a definitions block — the
+application's shell — is not updated); the definitions head is one of
+the two alternate counts (a rewrite would re-lay the record); the
+surface keeps elevation analysis ranges; it holds 31 definitions
+already; the new operation's inputs do not fit (no lines, an empty
+name, a non-finite option, a source that is not a line, polyline, 3D
+polyline or feature line, a point file without its parsed points or
+with more than the three option bits, a format that is not an object of
+the drawing); or the resulting surface cannot be rebuilt (a source no
+longer in the drawing, fewer than three points).
+
+The application's rebuilt mesh differs from this crate's in one respect
+the capture shows: a triangle born in a later edit's re-triangulation
+over a region a destructive boundary had emptied stays visible where the
+application keeps its deleted triangles by identity and leaves the new
+neighbours of the deleted set drawn (the captured breakline-after-boundary
+mesh draws 10 triangles where the rebuild draws 6, the four more along
+the boundary's outside). The record is valid either way; the
+application's next rebuild settles it.
+
 ## 3d. Surface style of a new drawing
 
 The surface style collection (style tree key 77, `AECC_SURFACE_STYLE` id
@@ -1538,6 +1663,35 @@ the application stops while it opens the drawing (E-P1, E-P3), with the
 application's identifier the same records open (E-P9). A profile written
 without the alignment's anchor opens but is not listed under the
 alignment, and is left out when the drawing is saved (E-R1).
+
+### Updating a layout profile's PVIs
+
+`set_profile_pvis(doc, profile, pvis, curves)` rewrites an existing
+layout profile's record with new PVIs (station, elevation) and one
+`VerticalCurve` per inner PVI — the application's profile-gradient edit
+(move a PVI, insert or delete one, change a curve). The record keeps its
+handle, name, layer, style, helper records and identifier, so the
+alignment's record (its profile list and its anchor by the identifier)
+does not change. Beside the geometry the writer carries the record's own
+form: the class keys as stored (order, values, texts, helpers — the
+application's 2027 records carry more keys than the create form and swap
+adjacent ones), the keys' closing `BL`, the app-private bits between the
+keys and the kind word, the record's 107 tail bits, the feature style
+and design check set it lists, the design-criteria bits, and, per inner
+PVI that had a curve, that curve's opening `BL`, crest word and minimum
+K values (the design criteria's stopping-sight, passing-sight and
+headlight K values). With all of this carried, an update with a
+record's own PVIs rewrites it bit for bit — the application's layout
+profiles of the tutorial drawings re-encode exactly where the crate
+writes their sites and containers (2026-12-07).
+
+Only a kind-0 design profile of the free-curve form is rewritten: a
+surface profile's chain, an offset profile's copy and a static copy's
+kept stations are refused, as are falling stations (two PVIs may share a
+station only without a curve at either, WC68) and curves that do not
+fit their tangents. `profile_vertical_curves()` reads a record back as
+the values the writer takes. Not re-laid by this writer: profile label
+groups (a profile view's grid follows when the application reopens).
 
 ### Profiles laid out entity by entity
 
@@ -2978,6 +3132,46 @@ The host resolves the package from either text when it is absolute (an
 environment variable at its start expanded); a relative path is not
 resolved against the drawing's folder.
 
+### Updating a subassembly's cells
+
+`set_subassembly_cells(doc, subassembly, update)` edits the cells the
+application's properties grid edits on an EXISTING subassembly — its
+name, its parameter values and its point/link/shape code names — keeping
+everything else the record holds: handle, layer, style, references,
+source texts, identifier and the shape the last generation left. The
+record is read field by field first and qualifies by re-encoding bit for
+bit (the byte check, not a form guess); the header (class keys, origin,
+scale frame and the runs around them) and the tail (the run after the
+parameter set) are carried as the record's own bits, the shape, the
+parameter set, the references and the texts are carried field by field.
+
+The same reader reads the application's stock-subassembly records: their
+name sits three texts before the script name `Subassembly.<name>` (a
+package's version and MD5, a stock script's MD5 or nothing between
+them), their parameter items may be string items (the value a text after
+the item's four texts) with flagged type words, and their display names
+are resource ids of the record's resource module. Every
+AECC_SUBASSEMBLY of the application's tutorial drawings re-encodes bit
+for bit through the writer (2026-12-08: 514 records across the corpus;
+the dynamic scripts — a combined link/area list — refused by name).
+
+An update's forms: the name is written in its slot and, when the
+record's third text holds the old name (the application's renamed
+records keep it there too), that text as well; a parameter value is
+written into its item (an integer must be one of the item's choice keys,
+a double must be finite, a text replaces a string item's value text); a
+code rename replaces every point, link and shape code of that name, the
+shape's code counts unchanged. The stored shape is not re-laid — a
+parameter edit changes the value the record stores, and the application
+re-lays the shape at its next rebuild (a form a captured edit proves;
+the in-app capture is pending). Refused by name: a dynamic script's
+combined link/area list, records that do not re-encode bit for bit,
+references that are not a subassembly's six, an empty name or code
+name, an unknown parameter or code, a value of another item type, a
+choice key the item's choices do not hold, a non-finite number, two
+updates of one parameter, and a code rename that takes a code's name
+that stays (a merge) or chains through another rename's target.
+
 ### OpenCAD Studio's road package
 
 The package OpenCAD Studio builds in code (`OCSRoad`: lane, shoulder and
@@ -3106,6 +3300,48 @@ group's stamp; the application opens the drawing with AUDIT 0 errors and
 its API values of the section equal those of its own. Lines are not added
 to a group that samples a source (the sections a new line would need are
 not written).
+
+### Moving an existing line
+
+`set_sample_line_stations(doc, group, updates)` moves the lines an
+existing group already holds: each `SampleLineUpdate { line, station,
+swath }` sets its line's station and/or its swath widths (left, right;
+`None` keeps the recorded value). The map (the 2027 tutorial corpus, 893
+sample lines: 19 over an alignment with curves in
+Sections-Project-Objects, the twin groups of Mass Haul-1/2, the 91-line
+groups of the Sections, Earthworks and Plan Production drawings): a
+line's station is the one BD after its origin and identity, its swath
+lives in its side vertices' offsets — every corpus line is one vertex
+per side at its group's width (30, 100, 150 or 300, left negative) with
+the vertex deltas 0 whatever the station, and two groups over the same
+corridor differ only in that width — so a station edit is that one word
+and a width edit the two offsets. The group keeps its lines in station
+order (the order of its references in every corpus record and the create
+form), so a moved line is written back into that order. A station is an
+arc length: the bound is the alignment's arc length
+(Sections-Project-Objects' SL-17.30 stands at 1729.048573328, past the
+chord bound).
+
+Each updated line and the group qualify first: each reads back and
+re-encodes bit for bit before anything is written (a refusal leaves the
+drawing's bits as they were). The rewrite keeps the line's name, word,
+style, group, sections and views, its vertices' station deltas (the line
+moves along the alignment; its shape keeps its vertices' station
+offsets) and its handle, layer and graphic data; the group keeps
+everything but its line order. Refused, by name: a group that is not one
+this crate writes or does not re-encode bit for bit; a line not of the
+group; a line updated twice; a line whose record is not one this crate
+writes (the application's save form — the corpus's 893 records are all
+of it, and each is that refusal); a station that is not finite or is off
+the alignment; a station move of a one-sided line (it stands at the
+station of its vertex nearest the alignment); swath widths that are not
+finite, negative, or both zero; a width edit of a line whose sides do
+not hold exactly one vertex each (a through-line's widths follow its
+vertices). Not claimed: the application's own edited form of the records
+(no capture — its save form's per-record GUID and tag bits may change on
+its edit), the re-sampling of the sections a moved line stands for (the
+section records keep their bits; the application re-samples on its next
+update) and section views' placements.
 
 ### Section views
 
