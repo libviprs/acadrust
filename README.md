@@ -1,3 +1,5 @@
+This is upstream acadrust at 6952c28d, renamed to libviprs-acadrust and nothing else, published so libviprs resolves it from the registry; it is dropped when upstream releases past that revision.
+
 # acadrust
 
 [![CI](https://github.com/hakanaktt/acadrust/actions/workflows/ci.yml/badge.svg)](https://github.com/hakanaktt/acadrust/actions/workflows/ci.yml)
